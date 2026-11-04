@@ -51,6 +51,18 @@ export interface FileOperationFeedback {
 
 let fileFeedbackSequence = 0;
 
+/** 选择位置页与文件页共用一个目录状态；进入前保存，退出时原样恢复，列表不重载、滚动位置不丢。 */
+interface DirectorySnapshot {
+  generation: number;
+  directory: string;
+  history: string[];
+  entries: NasFileEntry[];
+  pageOffset: number;
+  total: number;
+  nextFileOffset: number;
+  filesMore: boolean;
+}
+
 @ObservedV2
 export class ConnectionViewModel {
   @Trace address: string = '';
@@ -141,6 +153,7 @@ export class ConnectionViewModel {
   private confirmedInsecure: boolean = false;
   private history: string[] = [];
   private nextFileOffset: number = 0;
+  private pickSnapshot: DirectorySnapshot | undefined = undefined;
   private store: NasSessionStore = new NasSessionStore();
   private trustedDevice: TrustedDeviceStore = new TrustedDeviceStore();
   private fileTaskStore: FileTaskStore = new FileTaskStore();
@@ -571,6 +584,34 @@ export class ConnectionViewModel {
       this.history.pop();
     }
   }
+  /** 打开选择位置页前调用，记录当前目录与已加载分页。 */
+  beginDirectoryPick(): void {
+    this.pickSnapshot = { generation: this.generation, directory: this.directory, history: this.history.slice(),
+      entries: this.entries, pageOffset: this.pageOffset, total: this.total, nextFileOffset: this.nextFileOffset,
+      filesMore: this.filesMore };
+  }
+
+  /** 选择位置页的起点目录；用于判断“不能移动到自身或其子文件夹”。 */
+  get directoryPickOrigin(): string { return this.pickSnapshot?.directory ?? this.directory; }
+
+  /** 关闭选择位置页时恢复进入前的列表；加载中不恢复，避免被随后返回的分页覆盖。 */
+  endDirectoryPick(): boolean {
+    const snapshot = this.pickSnapshot;
+    if (snapshot === undefined) { return true; }
+    if (this.busy) { return false; }
+    this.pickSnapshot = undefined;
+    if (snapshot.generation !== this.generation) { return true; }
+    this.directory = snapshot.directory;
+    this.history = snapshot.history;
+    this.entries = snapshot.entries;
+    this.pageOffset = snapshot.pageOffset;
+    this.total = snapshot.total;
+    this.nextFileOffset = snapshot.nextFileOffset;
+    this.filesMore = snapshot.filesMore;
+    this.directoryErrorText = '';
+    return true;
+  }
+
   async refresh(): Promise<void> {
     await this.load(this.directory, 0);
   }
@@ -598,7 +639,7 @@ export class ConnectionViewModel {
   async createFolder(name: string): Promise<FileEditResult> {
     const connector = this.connector;
     const directory = this.directory;
-    if (connector === undefined || directory.length === 0 || !this.canStartFileTask()) { return 'failed'; }
+    if (connector === undefined || directory.length === 0 || !this.canStartFileTask('createFolder', 1)) { return 'failed'; }
     return this.editFiles((): Promise<FileEditResult> => this.startFileTask(connector,
       async (): Promise<undefined> => { await connector.createFolder(directory, name); return undefined; },
       '新建文件夹 ' + name, 'createFolder', [directory], directory + '/' + name), '文件夹已创建');
@@ -606,7 +647,7 @@ export class ConnectionViewModel {
 
   async renameEntry(entry: NasFileEntry, name: string): Promise<FileEditResult> {
     const connector = this.connector;
-    if (connector === undefined || this.directory.length === 0 || !this.canStartFileTask()) { return 'failed'; }
+    if (connector === undefined || this.directory.length === 0 || !this.canStartFileTask('rename', 1)) { return 'failed'; }
     return this.editFiles((): Promise<FileEditResult> => this.startFileTask(connector,
       async (): Promise<undefined> => { await connector.renameFile(entry.path, name); return undefined; },
       '重命名 ' + entry.name, 'rename', [entry.path], entry.path.slice(0, entry.path.lastIndexOf('/') + 1) + name), '名称已更新');
@@ -905,9 +946,9 @@ export class ConnectionViewModel {
     } finally { if (ticket === this.generation) { this.busy = false; } }
   }
 
-  async uploadFiles(): Promise<void> {
-    if (!this.authenticated || this.busy || this.directory.length === 0) { return; }
-    try { await this.queue.pickAndUpload(this.directory); }
+  async uploadFiles(directory: string = this.directory): Promise<void> {
+    if (!this.authenticated || this.busy || directory.length === 0) { return; }
+    try { await this.queue.pickAndUpload(directory); }
     catch (error) { await this.showFailure(error as Error, 'upload'); }
   }
 
@@ -941,8 +982,8 @@ export class ConnectionViewModel {
     } finally { if (ticket === this.generation) { this.busy = false; } }
   }
 
-  async uploadSharedFiles(): Promise<void> {
-    if (!this.authenticated || this.busy || this.queue.busy || this.sharedInbox.receiving || this.directory.length === 0) { return; }
+  async uploadSharedFiles(directory: string = this.directory): Promise<void> {
+    if (!this.authenticated || this.busy || this.queue.busy || this.sharedInbox.receiving || directory.length === 0) { return; }
     const ticket = this.generation;
     const files = this.sharedInbox.files.filter((file: SharedUploadFile): boolean => !this.submittedShares.includes(file.id));
     this.busy = true;
@@ -950,7 +991,7 @@ export class ConnectionViewModel {
     this.actionNotice = '';
     try {
       if (files.length > 0) {
-        const result = await this.queue.uploadSources(this.directory, files.map((file: SharedUploadFile): TransferUploadSource =>
+        const result = await this.queue.uploadSources(directory, files.map((file: SharedUploadFile): TransferUploadSource =>
           ({ uri: file.uri, name: file.fileName, bytes: file.size })), 'shareUpload');
         for (const index of result.acceptedIndices) { this.submittedShares.push(files[index].id); }
         if (ticket !== this.generation) { return; }
@@ -1117,7 +1158,13 @@ export class ConnectionViewModel {
   }
 
   private async refreshAfterFileEdit(): Promise<void> {
-    if (!await this.load(this.directory, 0)) {
+    // 重新加载到原先已加载的数量，列表能停留在用户操作前的位置附近。
+    const loaded = this.entries.length;
+    const refreshed = await this.load(this.directory, 0);
+    for (let page = 0; refreshed && page < 20 && this.filesMore && this.entries.length < loaded; page++) {
+      if (!await this.load(this.directory, this.nextFileOffset, true)) { break; }
+    }
+    if (!refreshed) {
       if (this.directoryErrorText.length > 0) {
         this.directoryErrorText = '操作已完成，但目录刷新失败：' + this.directoryErrorText;
         this.errorText = this.directoryErrorText;

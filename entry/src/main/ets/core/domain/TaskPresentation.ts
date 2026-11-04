@@ -72,8 +72,8 @@ export function taskRecords(scope: TaskScope, transfers: TransferQueueItem[], dr
       if (item.operation === 'legacy') { return; }
       result.push({ key: 'file:' + item.id, model: 'file', id: item.id, group: 'processing',
         name: item.label, path: item.target ?? item.sources.join('、'), state: item.state,
-        stateText: item.state === 'pending' ? '正在处理' : item.state === 'unknown' ? '结果待确认' :
-          item.state === 'completed' ? '已完成' : item.state === 'failed' ? '处理失败' : '已核对关闭',
+        stateText: item.state === 'pending' ? '正在处理' : item.state === 'unknown' ? '结果未知' :
+          item.state === 'completed' ? '已完成' : item.state === 'failed' ? '处理失败' : '已关闭',
         errorText: item.errorText, canRemove: taskEnded(item.state) });
     });
   }
