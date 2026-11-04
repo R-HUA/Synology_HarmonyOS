@@ -982,8 +982,12 @@ export class ConnectionViewModel {
     } finally { if (ticket === this.generation) { this.busy = false; } }
   }
 
-  async uploadSharedFiles(directory: string = this.directory): Promise<void> {
-    if (!this.authenticated || this.busy || this.queue.busy || this.sharedInbox.receiving || directory.length === 0) { return; }
+  /** 返回空串表示已全部交给传输队列；否则返回未上传的原因（被拦截、零项接收或出错）。 */
+  async uploadSharedFiles(directory: string = this.directory): Promise<string> {
+    if (!this.authenticated || this.busy || this.queue.busy || this.sharedInbox.receiving || directory.length === 0) {
+      return '传输队列暂不可用，请稍后再试';
+    }
+    let failure = '';
     const ticket = this.generation;
     const files = this.sharedInbox.files.filter((file: SharedUploadFile): boolean => !this.submittedShares.includes(file.id));
     this.busy = true;
@@ -994,16 +998,19 @@ export class ConnectionViewModel {
         const result = await this.queue.uploadSources(directory, files.map((file: SharedUploadFile): TransferUploadSource =>
           ({ uri: file.uri, name: file.fileName, bytes: file.size })), 'shareUpload');
         for (const index of result.acceptedIndices) { this.submittedShares.push(files[index].id); }
-        if (ticket !== this.generation) { return; }
+        if (ticket !== this.generation) { return '连接已变化，文件没有上传'; }
         if (result.acceptedIndices.length > 0) { this.actionNotice = '已将 ' + result.acceptedIndices.length.toString() + ' 个文件加入传输队列'; }
-        if (result.issues.length > 0) { this.errorText = result.issues[0].errorText; }
+        if (result.issues.length > 0) { this.errorText = result.issues[0].errorText; failure = result.issues[0].errorText; }
+        else if (result.acceptedIndices.length < files.length) { failure = '传输队列没有接收这些文件'; }
       }
       // 清理失败的条目下次只重试清理，不再次创建上传；新入站文件不在此快照内。
       await this.sharedInbox.consume(this.submittedShares);
       this.submittedShares = [];
     } catch (error) {
-      if (ticket === this.generation) { this.errorText = error instanceof Error ? error.message : '处理分享文件失败，请重试。'; }
+      failure = error instanceof Error ? error.message : '处理分享文件失败，请重试。';
+      if (ticket === this.generation) { this.errorText = failure; }
     } finally { if (ticket === this.generation) { this.busy = false; } }
+    return failure;
   }
 
   async discardSharedFiles(): Promise<void> {

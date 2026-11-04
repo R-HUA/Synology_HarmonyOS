@@ -6,7 +6,7 @@ import { fileUri } from '@kit.CoreFileKit';
 import { HdsNavigation, HdsSideBar, HdsNavigationTitleMode, HdsNavDestination, HdsTabs, HdsTabsController, SystemMaterialParams, IconStyleMode, TextStyleMode, ScrollEffectType, HdsNavigationMenuItemOptions, HdsSnackBar, SnackBarOperationType,
   HdsActionBar, ActionBarButton, BlurStrategy } from '@kit.UIDesignKit';
 import { NasFailure, NasFileEntry } from '../core/domain/DsmProtocol';
-import type { SharedUploadInbox } from '../features/sharing/SharedUploadInbox';
+import type { SharedUploadFile, SharedUploadInbox } from '../features/sharing/SharedUploadInbox';
 import type { FileTaskItem } from '../core/domain/FileOperations';
 import { DriveEntry, DriveEntryKind, DriveView, driveViewLabel } from '../core/domain/DriveProtocol';
 import { DriveUploadReview, DriveTransferModePicker } from '../features/drive/DriveTransferUi';
@@ -129,6 +129,8 @@ struct Index {
   @Local private observedDriveTransfers: DriveTransferModel = this.model.driveTransfers;
   @Local private observedDriveBrowser: DriveBrowserModel = this.model.drive;
   @Local private observedSharedInbox: SharedUploadInbox = this.model.sharedInbox;
+  /** 已确认或放弃过的分享文件 id；只有新到的文件才会自动打开选择位置页。 */
+  private handledShareIds: string[] = [];
   @Local private transferLiveView: TransferLiveView = new TransferLiveView();
   @Local private activeTab: number = 0;
   @Local private module: WorkbenchModule = 'root';
@@ -584,7 +586,7 @@ struct Index {
     if (mode === 'copy') { this.model.copyEntries(entries, target); }
     else if (mode === 'move') { this.model.moveEntries(entries, target); }
     else if (mode === 'upload') { this.runTransfer(async (): Promise<void> => { await this.model.uploadFiles(target); }); }
-    else if (mode === 'share-inbox') { this.runTransfer(async (): Promise<void> => { await this.model.uploadSharedFiles(target); }); }
+    else if (mode === 'share-inbox') { this.submitSharedUpload(target); }
     else if (mode === 'save') { this.model.extensions.setDownloadDestination(target.slice(1)); }
   }
 
@@ -1437,9 +1439,20 @@ struct Index {
   @Monitor('observedSharedInbox.files', 'model.authenticated', 'model.busy', 'pickerMode')
   private sharedInboxChanged(): void { this.maybeOpenSharePicker(); }
 
-  /** 幂等：已打开（pickerMode 非空）或已放弃（pendingCount 为 0）时不会重复打开。 */
+  /** 只为尚未确认或放弃过的分享文件自动打开；已处理批次失败后仅由“重新选择位置”显式重开。 */
+  private unhandledShareCount(): number {
+    return this.model.sharedInbox.files.filter((file: SharedUploadFile): boolean => !this.handledShareIds.includes(file.id)).length;
+  }
+
+  private markShareBatchHandled(): void {
+    for (const file of this.model.sharedInbox.files) {
+      if (!this.handledShareIds.includes(file.id)) { this.handledShareIds.push(file.id); }
+    }
+  }
+
+  /** 幂等：已打开（pickerMode 非空）或没有未处理文件时不会重复打开。 */
   private maybeOpenSharePicker(): void {
-    if (!this.model.authenticated || this.model.sharedInbox.pendingCount === 0 || this.model.busy ||
+    if (!this.model.authenticated || this.unhandledShareCount() === 0 || this.model.busy ||
       this.pickerMode.length > 0) { return; }
     if (this.module !== 'root') { this.exitModule(); }
     this.openDirectoryPicker('share-inbox');
@@ -1612,7 +1625,38 @@ struct Index {
   }
 
   private discardSharedAndLeave(): void {
+    // 传输进行中清理会被模型拒绝；不能假装已放弃，保留选择页。
+    if (this.model.busy || this.model.queue.busy) { this.showTitleMenuError('正在传输，稍后再放弃'); return; }
+    this.markShareBatchHandled();
     if (this.leaveDirectoryPicker()) { this.model.discardSharedFiles(); }
+  }
+
+  /** 确认即标记本批已处理；被拦截、零项接收或失败时按“未执行”弹框，只有“重新选择位置”会重开。 */
+  private async submitSharedUpload(target: string): Promise<void> {
+    const count = this.model.sharedInbox.pendingCount;
+    this.markShareBatchHandled();
+    let reason = '';
+    if (this.transferSubmitting || this.model.queue.busy || this.model.busy) { reason = '传输队列暂不可用，请稍后再试'; }
+    else {
+      this.transferSubmitting = true;
+      try { reason = await this.model.uploadSharedFiles(target); }
+      catch (error) { reason = error instanceof Error ? error.message : '传输操作未完成'; }
+      finally { this.transferSubmitting = false; }
+    }
+    if (reason.length > 0) { this.showShareUploadFailed(count, reason); }
+  }
+
+  private showShareUploadFailed(count: number, reason: string): void {
+    this.getUIContext().showAlertDialog({ title: '上传未执行',
+      message: count.toString() + ' 个文件没有发送到 NAS，原因：' + trimSentence(reason) + '。', autoCancel: true,
+      primaryButton: { value: '关闭', action: (): void => {} },
+      secondaryButton: { value: '重新选择位置', action: (): void => { this.reopenSharePicker(); } } });
+  }
+
+  private reopenSharePicker(): void {
+    if (!this.model.authenticated || this.model.sharedInbox.pendingCount === 0 || this.pickerMode.length > 0) { return; }
+    if (this.module !== 'root') { this.exitModule(); }
+    this.openDirectoryPicker('share-inbox');
   }
 
   private async loadTabSettings(): Promise<void> {

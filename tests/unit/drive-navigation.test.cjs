@@ -56,13 +56,14 @@ function method(source, name, extraGlobals = {}) {
   });
   return vm.runInNewContext(compiled.outputText + '\nSubject.prototype.' + name, { ...globals, ...extraGlobals });
 }
+let shareSeq = 0;
 function page() {
   const calls = [], paths = [];
   const state = {
     calls, module: 'drive', activeTab: 0, rootTab: 1, driveTabId: 'mydrive', photoTabId: 'photos',
     driveMoreView: '', photoMoreShared: false, photosInitialized: true,
     drivePinned: [], photoPinned: [], showPhotoShared: true, pickerMode: '', bootPending: false,
-    sheetVisible: false, formSubmitting: false, pickerEntries: [], pickerScrollOffset: 0, fileSelecting: false, selectedFiles: [], pageActive: true,
+    sheetVisible: false, formSubmitting: false, handledShareIds: [], transferSubmitting: false, pickerEntries: [], pickerScrollOffset: 0, fileSelecting: false, selectedFiles: [], pageActive: true,
     filesScroller: { currentOffset: () => ({ yOffset: 120 }), scrollTo(options) { calls.push('scroll:' + options.yOffset); } },
     showTitleMenuError(message) { calls.push('toast:' + message); },
     photoSpace: P.Personal, albumSpace: P.Personal, sharedSpace: P.Shared,
@@ -71,7 +72,8 @@ function page() {
     backup: { sources: [{}], selecting: false, submitting: false, reset() {}, async submit() { this.sources = []; } },
     tabsController: { changeIndex(index) { calls.push('index:' + index); } },
     updateTelemetryMode() {},
-    model: { authenticated: true, directory: '/hidden', busy: false, directoryPickOrigin: '/hidden', sharedInbox: { pendingCount: 0 },
+    model: { authenticated: true, directory: '/hidden', busy: false, directoryPickOrigin: '/hidden', sharedInbox: { files: [], get pendingCount() { return this.files.length; },
+        set pendingCount(count) { shareSeq++; this.files = Array.from({ length: count }, (_, i) => ({ id: 'share-' + shareSeq + '-' + i })); } },
       beginDirectoryPick() { calls.push('pick-begin'); }, endDirectoryPick() { calls.push('pick-end'); this.directory = this.directoryPickOrigin; return true; },
       dismissFileFeedback() {}, discardSharedFiles() { calls.push('discard-shared'); }, supports: () => true, extensions: {}, queue: { ready: true },
       photoBackup: { busy: false },
@@ -94,7 +96,7 @@ function page() {
   for (const name of ['switchTab', 'exitModule', 'enterModule', 'selectModuleTab', 'navigationBusy', 'visibleTabs',
     'expectedPhotoSpace', 'expectedPhotoSection', 'ensurePhotosOpen', 'effectivePhotoTab', 'exitDriveSearch',
     'backToDriveMore', 'driveViewMatches', 'selectDriveMore', 'selectPhotoSpace', 'cancelDirectoryPicker', 'cancelFileSelection',
-    'openModuleTasks', 'openPhotoTransfers', 'showAllTasks', 'openDirectoryPicker', 'leaveDirectoryPicker']) state[name] = method(index, name, { setTimeout: fn => fn() });
+    'openModuleTasks', 'openPhotoTransfers', 'showAllTasks', 'openDirectoryPicker', 'leaveDirectoryPicker', 'unhandledShareCount', 'markShareBatchHandled', 'maybeOpenSharePicker', 'reopenSharePicker']) state[name] = method(index, name, { setTimeout: fn => fn() });
   return state;
 }
 
@@ -665,4 +667,47 @@ test('new-folder reason follows folder, loading, write lock, task order and driv
   assert.equal(built[1].dimmed, false); assert.equal(built[1].why, ''); built[1].onClick(); assert.deepEqual(state.calls, ['form:create']);
   state.model.supports = () => false; assert.equal(buttons().length, 0);
   assert.doesNotMatch(index, /pickerCanCreateFolder/);
+});
+
+test('discarding shared files while transferring keeps the picker open and never auto-reopens a handled batch', () => {
+  const state = page(); let dialog;
+  state.getUIContext = () => ({ showAlertDialog(options) { dialog = options; } });
+  state.discardSharedAndLeave = method(index, 'discardSharedAndLeave');
+  const changed = () => method(index, 'sharedInboxChanged').call(state);
+  state.model.sharedInbox.pendingCount = 2; changed(); assert.equal(state.pickerMode, 'share-inbox');
+  state.navStack.pushPathByName('directory-picker', 'share-inbox');
+  state.model.queue.busy = true; state.calls.length = 0;
+  state.cancelDirectoryPicker(); dialog.secondaryButton.action();
+  assert.deepEqual(state.calls, ['toast:正在传输，稍后再放弃']); assert.equal(state.pickerMode, 'share-inbox');
+  // 用户直接退出（文件仍在）后，忙碌结束或选择页关闭都不会自动重开已处理批次。
+  state.model.queue.busy = false; state.calls.length = 0; state.discardSharedAndLeave();
+  assert.deepEqual(state.calls, ['pick-end', 'pop', 'scroll:120', 'discard-shared']); assert.equal(state.pickerMode, '');
+  state.calls.length = 0; state.model.busy = true; changed(); state.model.busy = false; changed();
+  assert.equal(state.pickerMode, ''); assert.deepEqual(state.calls, []);
+  // 之后新到的分享仍然自动打开。
+  state.model.sharedInbox.pendingCount = 1; changed(); assert.equal(state.pickerMode, 'share-inbox');
+});
+
+test('blocked or failed shared upload shows the not-sent dialog and only 重新选择位置 reopens the picker', async () => {
+  const state = page(); let dialog;
+  state.getUIContext = () => ({ showAlertDialog(options) { dialog = options; } });
+  state.showShareUploadFailed = method(index, 'showShareUploadFailed', { trimSentence: text => text.replace(/[。.\s]+$/, '') });
+  state.submitSharedUpload = method(index, 'submitSharedUpload');
+  const changed = () => method(index, 'sharedInboxChanged').call(state);
+  state.model.sharedInbox.pendingCount = 2; changed(); state.leaveDirectoryPicker();
+  // 队列忙：被拦截。
+  state.model.queue.busy = true; await state.submitSharedUpload('/share');
+  assert.equal(dialog.title, '上传未执行'); assert.equal(dialog.message, '2 个文件没有发送到 NAS，原因：传输队列暂不可用，请稍后再试。');
+  assert.equal(dialog.primaryButton.value, '关闭'); assert.equal(dialog.secondaryButton.value, '重新选择位置');
+  state.model.queue.busy = false; state.calls.length = 0; changed(); assert.equal(state.pickerMode, '');
+  dialog.primaryButton.action(); changed(); assert.equal(state.pickerMode, '');
+  // 零项被接收：模型返回原因。
+  dialog = undefined; state.model.uploadSharedFiles = async () => '传输队列没有接收这些文件';
+  await state.submitSharedUpload('/share');
+  assert.equal(dialog.message, '2 个文件没有发送到 NAS，原因：传输队列没有接收这些文件。');
+  changed(); assert.equal(state.pickerMode, '');
+  dialog.secondaryButton.action(); assert.equal(state.pickerMode, 'share-inbox');
+  // 成功不弹框。
+  state.leaveDirectoryPicker(); dialog = undefined; state.model.uploadSharedFiles = async () => '';
+  await state.submitSharedUpload('/share'); assert.equal(dialog, undefined);
 });
