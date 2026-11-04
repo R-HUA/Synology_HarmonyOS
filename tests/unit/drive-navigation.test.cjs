@@ -624,3 +624,45 @@ test('closing the share-inbox picker asks before discarding received files; othe
   method(index, 'onBackPress').call(state);
   assert.equal(dialog.title, '放弃上传这 3 个文件？'); assert.equal(state.pickerMode, 'share-inbox');
 });
+
+test('shared files arriving while loading or behind another picker open the share picker once it can', () => {
+  const state = page(); state.module = 'root';
+  state.maybeOpenSharePicker = method(index, 'maybeOpenSharePicker');
+  const changed = () => method(index, 'sharedInboxChanged').call(state);
+  assert.match(index, /@Monitor\('observedSharedInbox\.files', 'model\.authenticated', 'model\.busy', 'pickerMode'\)/);
+  state.model.busy = true; state.model.sharedInbox.pendingCount = 2; changed();
+  assert.equal(state.pickerMode, ''); assert.deepEqual(state.calls, []);
+  state.model.busy = false; changed();
+  assert.equal(state.pickerMode, 'share-inbox'); assert.deepEqual(state.calls, ['pick-begin', ['directory-picker', 'share-inbox']]);
+  state.calls.length = 0; changed(); assert.deepEqual(state.calls, [], 'already open: no reopen');
+  // 用户放弃后 pendingCount 为 0，关闭不会再打开。
+  state.model.sharedInbox.pendingCount = 0; state.leaveDirectoryPicker(); state.calls.length = 0; changed();
+  assert.equal(state.pickerMode, ''); assert.deepEqual(state.calls, []);
+  // 另一个选择页开着时到达，关闭后自动打开。
+  method(index, 'openDirectoryPicker').call(state, 'copy', [{ path: '/hidden/a' }]);
+  state.model.sharedInbox.pendingCount = 1; state.calls.length = 0; changed();
+  assert.equal(state.pickerMode, 'copy'); assert.deepEqual(state.calls, []);
+  state.leaveDirectoryPicker(); state.calls.length = 0; changed();
+  assert.equal(state.pickerMode, 'share-inbox'); assert.deepEqual(state.calls, ['pick-begin', ['directory-picker', 'share-inbox']]);
+});
+
+test('new-folder reason follows folder, loading, write lock, task order and drives the button', () => {
+  const state = page(); const reason = () => method(index, 'pickerCreateFolderReason').call(state);
+  Object.assign(state.model, { directory: '', busy: true, fileTasksLockReason: '记录损坏', fileTaskStartable: false, fileTaskBlockedText: '还有 1 个文件操作未完成' });
+  assert.equal(reason(), '请进入一个共享文件夹');
+  state.model.directory = '/share'; assert.equal(reason(), '正在加载，请稍候');
+  state.model.busy = false; assert.equal(reason(), '文件写入已暂停：记录损坏');
+  state.model.fileTasksLockReason = ''; assert.equal(reason(), '还有 1 个文件操作未完成');
+  state.model.fileTaskStartable = true; assert.equal(reason(), '');
+  const built = []; state.pickerCreateFolderReason = method(index, 'pickerCreateFolderReason');
+  state.actionBarButton = (label, icon, dimmed, onClick, primary, why) => { built.push({ label, dimmed, onClick, why }); return built[built.length - 1]; };
+  state.openForm = kind => state.calls.push('form:' + kind);
+  const buttons = () => method(index, 'pickerStartButtons').call(state);
+  state.model.fileTaskStartable = false; buttons();
+  assert.equal(built[0].dimmed, true); assert.equal(built[0].why, '还有 1 个文件操作未完成');
+  built[0].onClick(); assert.deepEqual(state.calls, ['toast:还有 1 个文件操作未完成']);
+  state.model.fileTaskStartable = true; state.calls.length = 0; buttons();
+  assert.equal(built[1].dimmed, false); assert.equal(built[1].why, ''); built[1].onClick(); assert.deepEqual(state.calls, ['form:create']);
+  state.model.supports = () => false; assert.equal(buttons().length, 0);
+  assert.doesNotMatch(index, /pickerCanCreateFolder/);
+});

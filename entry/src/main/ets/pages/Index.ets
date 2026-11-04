@@ -545,8 +545,23 @@ struct Index {
     return this.model.directory.length > 0 ? this.model.directory : '请进入一个共享文件夹';
   }
 
-  private pickerCanCreateFolder(): boolean {
-    return this.model.directory.length > 0 && !this.model.busy && this.model.supports('SYNO.FileStation.CreateFolder');
+  /** 新建文件夹的唯一判定：空串表示可用，否则同时用于置灰、读屏描述和点击提示。 */
+  private pickerCreateFolderReason(): string {
+    if (this.model.directory.length === 0) { return '请进入一个共享文件夹'; }
+    if (this.model.busy) { return '正在加载，请稍候'; }
+    if (this.model.fileTasksLockReason.length > 0) { return '文件写入已暂停：' + this.model.fileTasksLockReason; }
+    if (!this.model.fileTaskStartable) { return this.model.fileTaskBlockedText; }
+    return '';
+  }
+
+  /** 是否显示只看接口支持；暂不可用时置灰并说明原因。 */
+  private pickerStartButtons(): ActionBarButton[] {
+    if (!this.model.supports('SYNO.FileStation.CreateFolder')) { return []; }
+    const reason = this.pickerCreateFolderReason();
+    return [this.actionBarButton('新建文件夹', $r('sys.symbol.folder_badge_plus'), reason.length > 0, (): void => {
+      const current = this.pickerCreateFolderReason();
+      if (current.length > 0) { this.showTitleMenuError(current); } else { this.openForm('create'); }
+    }, false, reason)];
   }
 
   /** 关闭或确认后恢复进入前的目录与分页，再把列表滚回原位置。 */
@@ -1418,9 +1433,14 @@ struct Index {
     if (this.model.sharedInbox.errorText.length > 0) { this.showTitleMenuError(this.model.sharedInbox.errorText); }
   }
 
-  @Monitor('observedSharedInbox.files', 'model.authenticated')
-  private sharedInboxChanged(): void {
-    if (!this.model.authenticated || this.model.sharedInbox.pendingCount === 0 || this.pickerMode.length > 0) { return; }
+  /** 列表加载中或另一个选择页开着时先不打开；加载结束或选择页关闭后再检查一次。 */
+  @Monitor('observedSharedInbox.files', 'model.authenticated', 'model.busy', 'pickerMode')
+  private sharedInboxChanged(): void { this.maybeOpenSharePicker(); }
+
+  /** 幂等：已打开（pickerMode 非空）或已放弃（pendingCount 为 0）时不会重复打开。 */
+  private maybeOpenSharePicker(): void {
+    if (!this.model.authenticated || this.model.sharedInbox.pendingCount === 0 || this.model.busy ||
+      this.pickerMode.length > 0) { return; }
     if (this.module !== 'root') { this.exitModule(); }
     this.openDirectoryPicker('share-inbox');
   }
@@ -2833,11 +2853,7 @@ struct Index {
           Column() {
             HdsActionBar({ primaryButtonBuilder: (): void => { this.pickerPrimaryButton(); },
               primaryButtonBuilderWidth: LengthMetrics.vp(160),
-              startButtons: this.pickerCanCreateFolder() || this.model.supports('SYNO.FileStation.CreateFolder') ?
-                [this.actionBarButton('新建文件夹', $r('sys.symbol.folder_badge_plus'), !this.pickerCanCreateFolder(), (): void => {
-                  if (this.pickerCanCreateFolder()) { this.openForm('create'); }
-                  else { this.showTitleMenuError(this.model.directory.length === 0 ? '请进入一个共享文件夹' : '正在加载，请稍候'); }
-                })] : [],
+              startButtons: this.pickerStartButtons(),
               isExpand: true, blurStrategy: BlurStrategy.ENABLE })
           }.width('100%').padding({ bottom: this.navigationInset })
         }.width('100%').height('100%')
