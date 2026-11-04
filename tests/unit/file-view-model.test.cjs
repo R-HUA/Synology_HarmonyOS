@@ -59,7 +59,7 @@ async function fixture(options = {}) {
       return plain(saved.get(this.key) || []);
     }
     async save(tasks) {
-      if (storage.failSave) throw failure(K.Protocol);
+      if (storage.failSave) throw failure(storage.failKind ?? K.Protocol);
       assert.ok(this.key, 'an unread store must never save');
       saved.set(this.key, plain(tasks));
       calls.writes++;
@@ -611,4 +611,48 @@ test('actual task store keeps multi-selection delete, copy and move tasks, but s
   await assert.rejects(store.save([{ ...persistedTask, operation: 'rename', sources, task: undefined, state: 'failed' }]),
     error => error.kind === 0 && /格式/.test(error.message));
   assert.equal(writes.length, count);
+});
+
+test('records rejected before saving produce a retryable unsent feedback without sending the request', async () => {
+  const entries = [entry, { name: '目录', path: '/share/目录', isDirectory: true }];
+  const { model, calls, storage } = await fixture({ status: () => ({ finished: true }) });
+  storage.failSave = true; storage.failKind = K.InvalidInput;
+  assert.equal(await model.deleteEntries(entries), 'failed');
+  assert.equal(calls.start, 0);
+  assert.equal(model.fileFeedback.kind, 'unsent');
+  assert.equal(model.fileFeedback.operation, 'delete');
+  assert.equal(model.fileFeedback.count, 2);
+  assert.equal(model.fileFeedback.reason, '测试错误。');
+  assert.equal(model.fileTasksReady, true);
+  assert.doesNotMatch(model.errorText, /操作未发送/);
+  storage.failSave = false;
+  assert.equal(await model.retryFileFeedback(), 'completed');
+  assert.equal(calls.start, 1);
+  assert.equal(model.fileFeedback.kind, 'completed');
+  assert.equal(model.fileFeedback.count, 2);
+});
+
+test('unfinished file tasks block new operations with one merged message', async () => {
+  const { model } = await fixture();
+  assert.equal(await model.copyEntry(entry, '/other'), 'pending');
+  assert.equal(model.unfinishedFileTaskCount, 1);
+  assert.equal(model.fileTaskStartable, false);
+  assert.equal(await model.moveEntry(entry, '/other'), 'failed');
+  assert.equal(model.errorText, '还有 1 个文件操作未完成');
+  assert.equal(model.fileFeedback.kind, 'blocked');
+  assert.equal(await model.retryFileFeedback(), 'failed');
+});
+
+test('server rejection and storage lock publish structured feedback', async () => {
+  const { model, connector, storage } = await fixture();
+  connector.deleteFiles = async () => { throw failure(K.Permission); };
+  assert.equal(await model.deleteEntry(entry), 'failed');
+  assert.equal(model.fileFeedback.kind, 'failed');
+  assert.equal(model.fileFeedback.reason, '测试错误。');
+  storage.failSave = true;
+  assert.equal(await model.copyEntry(entry, '/other'), 'failed');
+  assert.equal(model.fileTasksReady, false);
+  assert.equal(model.fileTasksLockReason, '测试错误。');
+  assert.equal(model.fileTasksErrorText, '文件写入已暂停：测试错误。');
+  assert.equal(model.fileFeedback.kind, 'unsent');
 });

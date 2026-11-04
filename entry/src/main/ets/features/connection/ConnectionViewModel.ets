@@ -36,6 +36,21 @@ import type { NasConnectionAddress } from '../../core/domain/ConnectionRoutes';
 
 export { FileEditResult, FileTaskItem } from '../../core/domain/FileOperations';
 
+
+/** unsent：记录未落盘、请求未发出；failed：服务端明确拒绝；blocked：已有未完成操作；completed：服务端已确认。 */
+export type FileFeedbackKind = 'unsent' | 'failed' | 'blocked' | 'completed';
+
+export interface FileOperationFeedback {
+  id: number;
+  kind: FileFeedbackKind;
+  operation: FileMutationKind;
+  count: number;
+  reason: string;
+  target?: string;
+}
+
+let fileFeedbackSequence = 0;
+
 @ObservedV2
 export class ConnectionViewModel {
   @Trace address: string = '';
@@ -71,6 +86,12 @@ export class ConnectionViewModel {
   @Trace fileTasksReady: boolean = false;
   @Trace fileTasksErrorText: string = '';
   @Trace directoryErrorText: string = '';
+  /** 文件写操作的结构化反馈：界面据此弹出未发出/失败对话框或 Toast，不再拼进 errorText。 */
+  @Trace fileFeedback: FileOperationFeedback | undefined = undefined;
+  /** 文件操作记录写盘失败时的原因；非空表示写入被锁，由列表上方固定横幅提示。 */
+  @Trace fileTasksLockReason: string = '';
+  private fileRetry: (() => Promise<FileEditResult>) | undefined = undefined;
+  private fileUnsentReason: string = '';
   readonly queue: TransferQueue = new TransferQueue();
   readonly sharedInbox: SharedUploadInbox = sharedUploadInbox;
   readonly photoLibrary: PhotoLibrary = new PhotoLibrary();
@@ -526,7 +547,7 @@ export class ConnectionViewModel {
         !['completed', 'failed', 'cancelled', 'closed'].includes(item.state)) || this.queue.busy || this.queue.items.some((item): boolean =>
         !['completed', 'cancelled', 'failed', 'closed'].includes(item.state)) ||
         this.fileTasks.some((item: FileTaskItem): boolean => !['completed', 'failed', 'closed'].includes(item.state))) {
-        throw new NasFailure(NasErrorKind.InvalidInput, '仍有进行中或结果待核对的传输、文件操作，请先处理任务；不会为系统控制自动停止或重试它们。');
+        throw new NasFailure(NasErrorKind.InvalidInput, '仍有进行中或结果未知的传输、文件操作，请到任务页查看；不会为系统控制自动停止或重试它们。');
       }
     });
     if (ticket === this.generation && error !== undefined) { await this.showFailure(error as Error, 'control-device-info'); }
@@ -598,7 +619,8 @@ export class ConnectionViewModel {
   /** 多选共用一次服务端任务，保留所有源路径供结果核对。 */
   async deleteEntries(entries: NasFileEntry[]): Promise<FileEditResult> {
     const connector = this.connector;
-    if (connector === undefined || this.directory.length === 0 || !this.canStartFileTask()) { return 'failed'; }
+    if (connector === undefined || this.directory.length === 0 || !this.canStartFileTask('delete', entries.length)) { return 'failed'; }
+    this.fileRetry = (): Promise<FileEditResult> => this.deleteEntries(entries);
     const paths = entries.map((entry: NasFileEntry): string => entry.path);
     return this.editFiles(async (): Promise<FileEditResult> =>
       this.startFileTask(connector, (): Promise<NasFileTask> => connector.deleteFiles(paths),
@@ -612,7 +634,8 @@ export class ConnectionViewModel {
   /** 所有选中项一次提交，避免前一项未完成时阻断后续项。 */
   async copyEntries(entries: NasFileEntry[], directory: string): Promise<FileEditResult> {
     const connector = this.connector;
-    if (connector === undefined || !this.canStartFileTask()) { return 'failed'; }
+    if (connector === undefined || !this.canStartFileTask('copy', entries.length)) { return 'failed'; }
+    this.fileRetry = (): Promise<FileEditResult> => this.copyEntries(entries, directory);
     const paths = entries.map((entry: NasFileEntry): string => entry.path);
     return this.editFiles(async (): Promise<FileEditResult> =>
       this.startFileTask(connector, (): Promise<NasFileTask> => connector.copyFiles(paths, directory),
@@ -626,34 +649,71 @@ export class ConnectionViewModel {
   /** 批量移动沿用单项操作的任务持久化与查询流程。 */
   async moveEntries(entries: NasFileEntry[], directory: string): Promise<FileEditResult> {
     const connector = this.connector;
-    if (connector === undefined || !this.canStartFileTask()) { return 'failed'; }
+    if (connector === undefined || !this.canStartFileTask('move', entries.length)) { return 'failed'; }
+    this.fileRetry = (): Promise<FileEditResult> => this.moveEntries(entries, directory);
     const paths = entries.map((entry: NasFileEntry): string => entry.path);
     return this.editFiles(async (): Promise<FileEditResult> =>
       this.startFileTask(connector, (): Promise<NasFileTask> => connector.moveFiles(paths, directory),
         '移动 ' + (entries.length === 1 ? entries[0].name : entries.length.toString() + ' 项'), 'move', paths, directory), '移动已完成');
   }
 
-  private canStartFileTask(): boolean {
+  /** 未完成（含结果未知）的文件操作数，用于重复发起时的置灰与 Toast。 */
+  get unfinishedFileTaskCount(): number {
+    return this.fileTasks.filter((item: FileTaskItem): boolean => !['completed', 'failed', 'closed'].includes(item.state)).length;
+  }
+
+  /** 结果未知的文件操作数，用于列表上方固定横幅。 */
+  get unknownFileTaskCount(): number {
+    return this.fileTasks.filter((item: FileTaskItem): boolean => item.state === 'unknown').length;
+  }
+
+  /** 没有被锁、没有未完成操作时才允许再次发起复制/移动/删除。 */
+  get fileTaskStartable(): boolean {
+    return this.fileTasksReady && this.unfinishedFileTaskCount === 0 && this.canWriteAccount('fileStation');
+  }
+
+  /** 已有未完成操作时的统一提示。 */
+  get fileTaskBlockedText(): string {
+    return '还有 ' + Math.max(1, this.unfinishedFileTaskCount).toString() + ' 个文件操作未完成';
+  }
+
+  private canStartFileTask(operation: FileMutationKind, count: number): boolean {
     if (this.busy || !this.authenticated) { return false; }
     if (!this.fileTasksReady) {
       this.errorText = this.fileTasksErrorText || '尚未读取文件操作记录，请在任务页重试读取后再操作。';
+      this.publishFileFeedback('blocked', operation, count, this.errorText);
       return false;
     }
-    if (!this.canWriteAccount('fileStation')) {
-      this.errorText = '请先处理进行中或结果待核对的写入，并成功读取全部任务记录。';
-      return false;
-    }
-    if (this.fileTasks.some((item: FileTaskItem): boolean => !['completed', 'failed', 'closed'].includes(item.state))) {
-      this.errorText = '仍有文件操作进行中或结果待核对，请先处理已有任务。';
+    if (!this.canWriteAccount('fileStation') ||
+      this.fileTasks.some((item: FileTaskItem): boolean => !['completed', 'failed', 'closed'].includes(item.state))) {
+      this.errorText = this.fileTaskBlockedText;
+      this.publishFileFeedback('blocked', operation, count, this.errorText);
       return false;
     }
     if (this.fileTasks.length >= 1000 && !this.fileTasks.some((item: FileTaskItem): boolean =>
       ['completed', 'failed', 'closed'].includes(item.state))) {
-      this.errorText = '待核对的文件操作任务已达保存上限，请先查询已有任务。';
+      this.errorText = '结果未知的文件操作已达保存上限，请到任务页查看。';
       return false;
     }
     return true;
   }
+
+  private publishFileFeedback(kind: FileFeedbackKind, operation: FileMutationKind, count: number, reason: string,
+    target?: string): void {
+    fileFeedbackSequence++;
+    this.fileFeedback = { id: fileFeedbackSequence, kind: kind, operation: operation, count: count, reason: reason, target: target };
+  }
+
+  /** 只重试“未发出”的操作：此时服务端不可能收到过请求，重发不会重复修改。 */
+  async retryFileFeedback(): Promise<FileEditResult> {
+    const feedback = this.fileFeedback;
+    const retry = this.fileRetry;
+    this.fileFeedback = undefined;
+    if (feedback === undefined || feedback.kind !== 'unsent' || retry === undefined) { return 'failed'; }
+    return retry();
+  }
+
+  dismissFileFeedback(): void { this.fileFeedback = undefined; }
 
   private async startFileTask(connector: NasConnector, start: () => Promise<NasFileTask | undefined>, label: string,
     operation: FileMutationKind, sources: string[], target?: string): Promise<FileEditResult> {
@@ -667,8 +727,14 @@ export class ConnectionViewModel {
     // 意图在任何可能发送前落盘，崩溃后只核对，不猜测请求是否送达。
     const records = previous.concat([item]);
     if (ticket === this.generation) { this.fileTasks = records; }
+    this.fileUnsentReason = '';
     if (!await this.saveFileTasks(store, records, ticket)) {
-      if (ticket === this.generation) { this.fileTasks = previous; }
+      if (ticket === this.generation) {
+        this.fileTasks = previous;
+        // 意图没能落盘，请求一定没有发出：给出可重试的“未执行”反馈。
+        const reason = this.fileUnsentReason.length > 0 ? this.fileUnsentReason : this.fileTasksLockReason;
+        this.publishFileFeedback('unsent', operation, sources.length, reason, target);
+      }
       return 'failed';
     }
     if (ticket !== this.generation) { return 'failed'; }
@@ -678,7 +744,10 @@ export class ConnectionViewModel {
       if (ticket !== this.generation) { return 'pending'; }
       const rejected = error instanceof NasFailure && [NasErrorKind.InvalidInput, NasErrorKind.Permission, NasErrorKind.Unsupported].includes(error.kind);
       await this.updateFileTask(item.id, rejected ? 'failed' : 'unknown',
-        (error instanceof NasFailure ? error.message : '请求未完成。') + (rejected ? '' : ' 服务器可能已执行，请先核对。'), store, ticket);
+        (error instanceof NasFailure ? error.message : '请求未完成。') + (rejected ? '' : ' 结果未知，请到任务页查看。'), store, ticket);
+      if (rejected && ticket === this.generation) {
+        this.publishFileFeedback('failed', operation, sources.length, (error as NasFailure).message, target);
+      }
       if (error instanceof NasFailure && error.kind === NasErrorKind.SessionExpired) { await this.showFailure(error as Error, 'file-operation'); }
       return rejected ? 'failed' : 'pending';
     }
@@ -755,8 +824,11 @@ export class ConnectionViewModel {
         [NasErrorKind.Network, NasErrorKind.Http, NasErrorKind.Protocol, NasErrorKind.SessionExpired, NasErrorKind.Cancelled].includes(error.kind) || error.code === 599;
       const stateUnknown = unknown || rejectedQuery;
       const text = (error instanceof NasFailure ? error.message : '查询文件操作任务失败。') +
-        (stateUnknown ? ' 结果尚未确认，可在任务页继续查询，请勿重复提交操作。' : ' 请先核对目录中的实际结果。');
+        (stateUnknown ? ' 结果未知，请到任务页查看，可继续查询，请勿重复提交操作。' : ' 请先核对目录中的实际结果。');
       const saved = await this.updateFileTask(item.id, stateUnknown ? 'unknown' : 'failed', text, store, ticket);
+      if (!stateUnknown && ticket === this.generation) {
+        this.publishFileFeedback('failed', item.operation, item.sources.length, failure.message, item.target);
+      }
       if (error instanceof NasFailure && error.kind === NasErrorKind.SessionExpired) {
         await this.showFailure(failure, 'file-task');
         return 'failed';
@@ -779,18 +851,20 @@ export class ConnectionViewModel {
   private async saveFileTasks(store: FileTaskStore, tasks: FileTaskItem[], ticket: number): Promise<boolean> {
     try {
       await store.save(tasks);
-      if (ticket === this.generation) { this.fileTasksReady = true; this.fileTasksErrorText = ''; }
+      if (ticket === this.generation) { this.fileTasksReady = true; this.fileTasksErrorText = ''; this.fileTasksLockReason = ''; }
       return true;
     } catch (error) {
       if (ticket !== this.generation) { return false; }
       if (error instanceof NasFailure && error.kind === NasErrorKind.InvalidInput) {
         // 写盘前就被拒绝：原记录没变，请求也没发出，不需要暂停其他写入。
-        this.errorText = '操作未发送：' + error.message + '可以重试。';
+        // 只记录原因，由调用方转成结构化的“未执行”对话框反馈。
+        this.fileUnsentReason = error.message;
         return false;
       }
       this.fileTasksReady = false;
       const reason = error instanceof NasFailure ? error.message : '无法写入本机存储。';
-      this.fileTasksErrorText = '文件操作记录保存失败（' + reason + '），新的写入已暂停；请在任务页重试保存。';
+      this.fileTasksLockReason = reason;
+      this.fileTasksErrorText = '文件写入已暂停：' + reason;
       this.errorText = this.fileTasksErrorText;
       return false;
     }
@@ -999,6 +1073,7 @@ export class ConnectionViewModel {
       this.fileTasks = current;
       this.fileTasksReady = true;
       this.fileTasksErrorText = '';
+      this.fileTasksLockReason = '';
     } catch (error) {
       if (ticket === this.generation) {
         this.fileTasksErrorText = error instanceof NasFailure ? error.message :
@@ -1020,14 +1095,20 @@ export class ConnectionViewModel {
     try {
       result = await action();
       if (ticket !== this.generation) { return 'failed'; }
-      if (result === 'completed') { this.actionNotice = notice; }
+      if (result === 'completed') {
+        this.actionNotice = notice;
+        const done = this.fileTasks.length > 0 ? this.fileTasks[this.fileTasks.length - 1] : undefined;
+        if (done !== undefined && done.state === 'completed') {
+          this.publishFileFeedback('completed', done.operation, done.sources.length, '', done.target);
+        }
+      }
       else if (result === 'pending') { this.actionNotice = '操作已提交，可在任务页继续查询结果，请勿重复提交。'; }
     } catch (error) {
       if (ticket === this.generation) {
         await this.showFailure(error as Error, 'file-operation');
         if (error instanceof NasFailure &&
           [NasErrorKind.Network, NasErrorKind.Http, NasErrorKind.Protocol].includes(error.kind)) {
-          this.errorText += ' 操作结果尚未确认，请先刷新目录核对，再决定是否重新操作。';
+          this.errorText += ' 结果未知，请到任务页查看。';
         }
       }
     } finally { if (ticket === this.generation) { this.busy = false; this.mutationInFlight = false; } }
@@ -1212,6 +1293,9 @@ export class ConnectionViewModel {
     this.fileTasks = [];
     this.fileTasksReady = false;
     this.fileTasksErrorText = '';
+    this.fileTasksLockReason = '';
+    this.fileFeedback = undefined;
+    this.fileRetry = undefined;
     this.directoryErrorText = '';
     this.fileTaskStore = new FileTaskStore();
     this.photosOpened = false;
