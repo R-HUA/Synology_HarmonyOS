@@ -592,3 +592,35 @@ test('module back keeps the File Station selection in the hidden root page', () 
   assert.equal(state.module, 'root'); assert.equal(state.selectedFiles.length, 2);
   assert.doesNotMatch(index, /pendingEntries|pendingOperation|sharedInboxCard/);
 });
+
+test('picker subtitle always shows the path; the invalid reason is only spoken and toasted', () => {
+  const state = page(); state.pickerMode = 'move';
+  state.pickerSubtitle = method(index, 'pickerSubtitle');
+  state.pickerInvalidReason = () => '不能移动到自身或其子文件夹'; state.pickerBusyReason = () => '';
+  assert.equal(state.pickerSubtitle(), '/hidden');
+  assert.equal(method(index, 'pickerUnavailableDescription').call(state), '不可用，不能移动到自身或其子文件夹');
+  state.pickerInvalidReason = () => '';
+  assert.equal(method(index, 'pickerUnavailableDescription').call(state), '');
+  state.model.directory = '';
+  assert.equal(state.pickerSubtitle(), '请进入一个共享文件夹');
+  assert.doesNotMatch(index, /menu: \{ value: this\.model\.supports\('SYNO\.FileStation\.CreateFolder'\)/);
+  assert.match(index, /accessibilityDescription\('不可用，' \+ unavailableReason\)/);
+  assert.doesNotMatch(require('node:fs').readFileSync(require('node:path').join(__dirname, '../../entry/src/main/ets/features/files/FileStationPage.ets'), 'utf8'), /refreshedCount/);
+});
+
+test('closing the share-inbox picker asks before discarding received files; other modes close directly', () => {
+  const state = page(); let dialog;
+  state.getUIContext = () => ({ showAlertDialog(options) { dialog = options; } });
+  state.discardSharedAndLeave = method(index, 'discardSharedAndLeave');
+  state.pickerMode = 'copy'; state.cancelDirectoryPicker();
+  assert.equal(dialog, undefined); assert.equal(state.pickerMode, '');
+  state.pickerMode = 'share-inbox'; state.model.sharedInbox.pendingCount = 3; state.calls.length = 0;
+  state.cancelDirectoryPicker();
+  assert.equal(dialog.title, '放弃上传这 3 个文件？'); assert.deepEqual(state.calls, []); assert.equal(state.pickerMode, 'share-inbox');
+  dialog.primaryButton.action(); assert.deepEqual(state.calls, []);
+  assert.equal(dialog.secondaryButton.value, '放弃'); dialog.secondaryButton.action();
+  assert.deepEqual(state.calls, ['pick-end', 'pop', 'scroll:0', 'discard-shared']); assert.equal(state.pickerMode, '');
+  dialog = undefined; state.pickerMode = 'share-inbox'; state.navStack.pushPathByName('directory-picker', 'share-inbox'); state.calls.length = 0;
+  method(index, 'onBackPress').call(state);
+  assert.equal(dialog.title, '放弃上传这 3 个文件？'); assert.equal(state.pickerMode, 'share-inbox');
+});

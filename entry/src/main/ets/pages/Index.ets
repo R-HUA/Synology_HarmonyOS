@@ -541,8 +541,8 @@ struct Index {
   }
 
   private pickerSubtitle(): string {
-    const reason = this.pickerInvalidReason();
-    return reason.length > 0 ? reason : this.model.directory;
+    // 始终显示当前路径；无效原因只在点主按钮时以轻提示说明。根目录没有路径，保留引导文案。
+    return this.model.directory.length > 0 ? this.model.directory : '请进入一个共享文件夹';
   }
 
   private pickerCanCreateFolder(): boolean {
@@ -573,12 +573,19 @@ struct Index {
     else if (mode === 'save') { this.model.extensions.setDownloadDestination(target.slice(1)); }
   }
 
+  /** 置灰但仍可点的主按钮需让读屏知道不可用及原因。 */
+  private pickerUnavailableDescription(): string {
+    const reason = this.pickerInvalidReason().length > 0 ? this.pickerInvalidReason() : this.pickerBusyReason();
+    return reason.length > 0 ? '不可用，' + reason : '';
+  }
+
   @Builder
   pickerPrimaryButton() {
     Button(this.pickerConfirmLabel()).type(ButtonType.Capsule).buttonStyle(ButtonStyleMode.EMPHASIZED)
       .height(40).width('100%').fontSize(16)
       .opacity(this.pickerInvalidReason().length > 0 || this.pickerBusyReason().length > 0 ? 0.4 : 1)
       .accessibilityText(this.pickerConfirmLabel())
+      .accessibilityDescription(this.pickerUnavailableDescription())
       .onClick((): void => { this.confirmDirectoryPicker(); })
   }
 
@@ -652,19 +659,25 @@ struct Index {
 
   /** 置灰按钮保持可点击，仅降低不透明度；点击后给出原因，避免“点了没反应”。 */
   private actionBarButton(label: Resource | string, icon: Resource, dimmed: boolean, onClick: () => void,
-    primary: boolean = false): ActionBarButton {
+    primary: boolean = false, unavailableReason: string = ''): ActionBarButton {
+    const modifier = new ButtonModifier().opacity(dimmed ? 0.4 : 1);
+    if (dimmed) { modifier.accessibilityDescription('不可用，' + unavailableReason); }
     return new ActionBarButton({ enabled: true, onClick: onClick,
       baseIconSymbolGlyphModifier: new SymbolGlyphModifier(icon),
-      iconFillColor: primary ? undefined : ColorMetrics.resourceColor($r('sys.color.icon_primary')),
+      iconFillColor: primary ? undefined : this.secondaryIconColor(),
       accessibilityText: label, hoverTips: label,
-      buttonModifier: new ButtonModifier().opacity(dimmed ? 0.4 : 1) });
+      buttonModifier: modifier });
+  }
+
+  private secondaryIconColor(): ColorMetrics | undefined {
+    try { return ColorMetrics.resourceColor($r('sys.color.icon_primary')); } catch { return undefined; }
   }
 
   private selectionBarButton(action: FileSelectionAction | 'more', primary: boolean = false): ActionBarButton {
     return this.actionBarButton(this.selectionLabel(action), this.selectionIcon(action),
       this.selectionActionState(action) === 'disabled', (): void => {
         if (action === 'more') { this.selectionMenuVisible = true; } else { this.selectionActionTap(action); }
-      }, primary);
+      }, primary, action === 'more' ? '' : this.selectionDisabledReason(action));
   }
 
   private selectionButtons(actions: (FileSelectionAction | 'more')[]): ActionBarButton[] {
@@ -1570,8 +1583,16 @@ struct Index {
 
   private cancelDirectoryPicker(): void {
     if (this.backup.submitting) { return; }
-    const sharing = this.pickerMode === 'share-inbox';
-    if (this.leaveDirectoryPicker() && sharing) { this.model.discardSharedFiles(); }
+    if (this.pickerMode !== 'share-inbox') { this.leaveDirectoryPicker(); return; }
+    const count = this.model.sharedInbox.pendingCount;
+    if (count === 0) { this.leaveDirectoryPicker(); return; }
+    this.getUIContext().showAlertDialog({ title: '放弃上传这 ' + count.toString() + ' 个文件？', message: '这些文件还没有上传到 NAS。', autoCancel: true,
+      primaryButton: { value: '继续选择', action: (): void => {} },
+      secondaryButton: { value: '放弃', fontColor: $r('sys.color.warning'), action: (): void => { this.discardSharedAndLeave(); } } });
+  }
+
+  private discardSharedAndLeave(): void {
+    if (this.leaveDirectoryPicker()) { this.model.discardSharedFiles(); }
   }
 
   private async loadTabSettings(): Promise<void> {
@@ -2824,10 +2845,7 @@ struct Index {
         .titleBar({ enableComponentSafeArea: true, content: {
           backIcon: { icon: new SymbolGlyphModifier($r('sys.symbol.xmark')).fontSize(24), type: IconStyleMode.SMALL,
             action: (): void => { this.cancelDirectoryPicker(); } },
-          title: { mainTitle: this.pickerTitle(), subTitle: this.pickerSubtitle() },
-          menu: { value: this.model.supports('SYNO.FileStation.CreateFolder') ? [{ content: { label: '新建文件夹',
-            icon: $r('sys.symbol.folder_badge_plus'), type: IconStyleMode.SMALL, isEnabled: this.pickerCanCreateFolder(),
-            action: (): void => { this.openForm('create'); } } }] : [] } } })
+          title: { mainTitle: this.pickerTitle(), subTitle: this.pickerSubtitle() } } })
         .bindToScrollable([this.pickerScroller])
         .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.BOTTOM])
         .onBackPressed((): boolean => { return this.onBackPress(); })

@@ -37,7 +37,6 @@ export struct FileStationPage {
   private resizeTimer: number = -1;
   private breadcrumbScroller: Scroller = new Scroller();
   @Local private refreshing: boolean = false;
-  @Local private refreshedCount: number | undefined = undefined;
   /** 固定横幅区的实际高度，叠加到列表 contentStartOffset，保证横幅不遮挡首行。 */
   @Local private bannerHeight: number = 0;
 
@@ -46,19 +45,19 @@ export struct FileStationPage {
   @Monitor('model.directory')
   private revealBreadcrumb(): void { setTimeout((): void => { this.breadcrumbScroller.scrollEdge(Edge.End); }, 0); }
 
-  @Monitor('active', 'model.busy')
-  private clearRefreshedCount(): void {
-    if (!this.active || this.model.busy) { this.refreshedCount = undefined; }
+
+  private showRefreshedCount(count: number): void {
+    try { this.getUIContext().getPromptAction().showToast({ message: count.toString() + ' 项', duration: 1500 }); } catch { /* 提示失败不影响列表 */ }
   }
 
   /** 目录选择页只统计文件夹，尚有未加载分页时不显示不完整计数。 */
   private async refreshFiles(): Promise<void> {
-    this.refreshedCount = undefined;
     await this.model.refresh();
     this.refreshing = false;
     if (this.active && this.model.directoryErrorText.length === 0) {
-      if (this.pickerMode.length === 0) { this.refreshedCount = this.model.total; }
-      else if (!this.model.filesMore) { this.refreshedCount = this.visibleEntries().length; }
+      // 计数用轻提示，不进横幅区，避免列表随出现/消失跳动。
+      const count = this.pickerMode.length === 0 ? this.model.total : !this.model.filesMore ? this.visibleEntries().length : -1;
+      if (count >= 0) { this.showRefreshedCount(count); }
     }
   }
 
@@ -168,14 +167,10 @@ export struct FileStationPage {
           retainedContent: true, managementAvailable: false,
           available: !this.model.busy && !this.pickerBusy, onRetry: (): void => { this.refreshFiles(); } })
       }
-      if (this.refreshedCount !== undefined) {
-        Text(this.refreshedCount.toString() + ' 项').fontSize(12).fontColor($r('sys.color.font_secondary'))
-          .width('100%').height(32).textAlign(TextAlign.Center)
-      }
     }.width('100%').padding({ left: WorkbenchMetrics.pageMargin, right: WorkbenchMetrics.pageMargin })
       .position({ x: 0, y: this.topInset })
       .onAreaChange((_old: Area, area: Area): void => {
-        const height = this.showLockBanner() || this.showUnknownBanner() || this.refreshedCount !== undefined ? Number(area.height) : 0;
+        const height = this.showLockBanner() || this.showUnknownBanner() ? Number(area.height) : 0;
         if (height !== this.bannerHeight) { this.bannerHeight = height; }
       })
   }
@@ -250,7 +245,6 @@ export struct FileStationPage {
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource): void => {
           if (offset > 0 && (source === ScrollSource.DRAG || source === ScrollSource.FLING)) {
-            this.refreshedCount = undefined;
           }
         })
         .onReachEnd((): void => {
