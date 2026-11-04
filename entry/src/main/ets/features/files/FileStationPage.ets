@@ -4,7 +4,7 @@ import { WorkbenchBreadcrumb, workbenchBreadcrumbs, workbenchBytes, workbenchRel
   workbenchFileGridColumns, workbenchFileGridMetadata } from '../workbench/WorkbenchPresentation';
 import { interactionFeedback } from '../../platform/InteractionFeedback';
 import { ImagePreview } from '../workbench/ImagePreview';
-import { WorkbenchMetrics, WorkbenchEmptyState, WorkbenchEntryRow, WorkbenchNotice, WorkbenchInfoRow, WorkbenchServiceError } from '../workbench/WorkbenchUi';
+import { WorkbenchMetrics, WorkbenchEmptyState, WorkbenchEntryRow, WorkbenchInfoRow, WorkbenchServiceError } from '../workbench/WorkbenchUi';
 
 /** File Station 列表复用于文件页和独立的目录选择页，页面级工具由宿主标题栏承载。 */
 @ComponentV2
@@ -18,23 +18,15 @@ export struct FileStationPage {
   @Local private inspected: NasFileEntry | undefined = undefined;
   private detailStack: NavPathStack = new NavPathStack();
   @Param errorText: string = '';
-  @Param pendingEntries: NasFileEntry[] = [];
   @Param selecting: boolean = false;
   @Param selectedPaths: string[] = [];
-  @Param pendingOperation: string = '';
-  @Param canUseDestination: boolean = false;
   @Param pickerMode: string = '';
-  @Param selectionCount: number = 0;
   @Param pickerBusy: boolean = false;
-  @Param pickerError: string = '';
-  @Param canConfirm: boolean = false;
   @Event onOpenForm: (kind: string, entry?: NasFileEntry) => void = (): void => {};
   @Event onOpenImage: (entry: NasFileEntry) => void = (): void => {};
   @Event onNavigateBreadcrumb: (path: string) => void = (): void => {};
-  @Event onApplyDestination: () => void = (): void => {};
-  @Event onCancelDestination: () => void = (): void => {};
-  @Event onConfirm: () => void = (): void => {};
-  @Event onCancel: () => void = (): void => {};
+  /** 打开任务页，用于“结果未知”“写入被锁”横幅。 */
+  @Event onOpenTasks: () => void = (): void => {};
   @Event onToggleSelection: (entry: NasFileEntry) => void = (): void => {};
   @Param menuForEntry: (entry: NasFileEntry) => MenuElement[] = (_entry: NasFileEntry): MenuElement[] => [];
   @Event onBeginSelection: (entry: NasFileEntry) => void = (): void => {};
@@ -46,6 +38,8 @@ export struct FileStationPage {
   private breadcrumbScroller: Scroller = new Scroller();
   @Local private refreshing: boolean = false;
   @Local private refreshedCount: number | undefined = undefined;
+  /** 固定横幅区的实际高度，叠加到列表 contentStartOffset，保证横幅不遮挡首行。 */
+  @Local private bannerHeight: number = 0;
 
   aboutToDisappear(): void { clearTimeout(this.resizeTimer); this.resizeTimer = -1; }
 
@@ -88,54 +82,6 @@ export struct FileStationPage {
       .constraintSize({ minHeight: WorkbenchMetrics.touchSize }).align(Alignment.Start)
   }
 
-  @Builder
-  destinationBar() {
-    if (this.pendingEntries.length > 0) {
-      Column({ space: 4 }) {
-        Text(this.pendingEntries.length === 1 ?
-          (this.pendingOperation === 'copy' ? '复制“' : '移动“') + this.pendingEntries[0].name + '”' :
-          this.pendingOperation === 'copy' ? $r('app.string.file_copy_selected', this.pendingEntries.length) :
-          $r('app.string.file_move_selected', this.pendingEntries.length))
-          .fontSize(14).width('100%').fontColor($r('sys.color.font_secondary')).maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (this.model.directory.length === 0) {
-          Text('请选择目标文件夹').fontSize(12).width('100%').fontColor($r('sys.color.font_tertiary'))
-        }
-        Row({ space: 12 }) {
-          Button(this.pendingOperation === 'copy' ? '复制到此处' : '移动到此处').constraintSize({ minHeight: WorkbenchMetrics.touchSize }).layoutWeight(1)
-            .enabled(!this.model.busy && this.canUseDestination).onClick((): void => { this.onApplyDestination(); })
-          Button('取消').constraintSize({ minHeight: WorkbenchMetrics.touchSize }).buttonStyle(ButtonStyleMode.TEXTUAL).enabled(!this.model.busy)
-            .onClick((): void => { this.onCancelDestination(); })
-        }.width('100%')
-      }.width('100%').padding(12).borderRadius(WorkbenchMetrics.innerRadius).backgroundColor($r('app.color.workbench_subtle'))
-        .alignItems(HorizontalAlign.Start)
-    }
-  }
-
-  @Builder
-  pickerBar() {
-    if (this.pickerMode.length > 0) {
-      Column({ space: 4 }) {
-        if (this.model.directory.length === 0) {
-          Text('请进入目标文件夹').fontSize(14).fontColor($r('sys.color.font_secondary')).width('100%')
-        }
-        if (this.pickerMode === 'backup') {
-          Text('已选择 ' + this.selectionCount.toString() + ' 项照片与视频').fontSize(14)
-            .fontColor($r('sys.color.font_secondary')).width('100%')
-        }
-        WorkbenchNotice({ text: this.pickerError, warning: true })
-        Row({ space: 12 }) {
-          Button(this.pickerBusy ? '正在准备…' : this.pickerMode === 'backup' ? '备份到此处' : '保存到此目录')
-            .constraintSize({ minHeight: WorkbenchMetrics.touchSize }).layoutWeight(1).enabled(this.canConfirm && !this.pickerBusy)
-            .onClick((): void => { this.onConfirm(); })
-          Button('取消').constraintSize({ minHeight: WorkbenchMetrics.touchSize }).buttonStyle(ButtonStyleMode.TEXTUAL)
-            .enabled(!this.pickerBusy).onClick((): void => { this.onCancel(); })
-        }.width('100%')
-      }.width('100%').padding(12).borderRadius(WorkbenchMetrics.innerRadius).backgroundColor($r('app.color.workbench_subtle'))
-        .alignItems(HorizontalAlign.Start)
-    }
-  }
-
   private visibleEntries(): NasFileEntry[] {
     return this.pickerMode.length > 0 ? this.model.entries.filter((entry: NasFileEntry): boolean => entry.isDirectory) : this.model.entries;
   }
@@ -176,20 +122,62 @@ export struct FileStationPage {
         }
       }.width('100%').constraintSize({ minHeight: 48 })
         .padding({ left: this.grid ? 0 : 16, right: this.grid ? 0 : 16 })
+    }.width('100%').padding({ top: 4, bottom: 8 }).alignItems(HorizontalAlign.Start)
+      // 选择位置页的路径在标题栏副标题里，列表不再重复。
+      .visibility(this.pickerMode.length > 0 ? Visibility.None : Visibility.Visible)
+  }
+
+  /** 只在文件页显示：结果未知、写入被锁两类长驻状态，固定在标题栏与列表之间，不放进分组头。 */
+  private showUnknownBanner(): boolean { return this.pickerMode.length === 0 && this.model.unknownFileTaskCount > 0; }
+  private showLockBanner(): boolean { return this.pickerMode.length === 0 && this.model.fileTasksLockReason.length > 0; }
+
+  @Builder
+  bannerAction(label: string, action: () => void) {
+    Button(label).type(ButtonType.Capsule).buttonStyle(ButtonStyleMode.TEXTUAL).fontSize(14)
+      .constraintSize({ minHeight: WorkbenchMetrics.touchSize }).padding({ left: 8, right: 8 })
+      .onClick(action)
+  }
+
+  @Builder
+  fixedBanners() {
+    Column({ space: 8 }) {
+      if (this.showLockBanner()) {
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.exclamationmark_circle')).fontSize(20).fontColor([$r('sys.color.warning')])
+            .accessibilityLevel('no')
+          Text('文件写入已暂停：' + this.model.fileTasksLockReason).fontSize(14).fontColor($r('sys.color.warning'))
+            .layoutWeight(1).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+          this.bannerAction('重试', (): void => { this.model.reloadFileTasks(); })
+          this.bannerAction('去任务页', (): void => { this.onOpenTasks(); })
+        }.width('100%').padding({ left: 12, right: 4, top: 4, bottom: 4 })
+          .borderRadius(WorkbenchMetrics.innerRadius).backgroundColor($r('app.color.workbench_danger_surface'))
+      }
+      if (this.showUnknownBanner()) {
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.info_circle')).fontSize(20).fontColor([$r('sys.color.icon_secondary')])
+            .accessibilityLevel('no')
+          Text(this.model.unknownFileTaskCount.toString() + ' 项操作结果未知，请到任务页查看').fontSize(14)
+            .fontColor($r('sys.color.font_primary')).layoutWeight(1).maxLines(2)
+          this.bannerAction('去任务页', (): void => { this.onOpenTasks(); })
+        }.width('100%').padding({ left: 12, right: 4, top: 4, bottom: 4 })
+          .borderRadius(WorkbenchMetrics.innerRadius).backgroundColor($r('app.color.workbench_subtle'))
+      }
+      if (this.active && this.model.directoryErrorText.length > 0 && this.visibleEntries().length > 0) {
+        // 保留旧内容时只弹 SnackBar，本身不占位。
+        WorkbenchServiceError({ message: this.model.directoryErrorText, title: $r('app.string.file_list_unavailable'),
+          retainedContent: true, managementAvailable: false,
+          available: !this.model.busy && !this.pickerBusy, onRetry: (): void => { this.refreshFiles(); } })
+      }
       if (this.refreshedCount !== undefined) {
         Text(this.refreshedCount.toString() + ' 项').fontSize(12).fontColor($r('sys.color.font_secondary'))
           .width('100%').height(32).textAlign(TextAlign.Center)
       }
-      this.destinationBar()
-      this.pickerBar()
-      if (this.active && this.model.directoryErrorText.length > 0) {
-        WorkbenchServiceError({ message: this.model.directoryErrorText, title: $r('app.string.file_list_unavailable'),
-          retainedContent: this.visibleEntries().length > 0, managementAvailable: false,
-          available: !this.model.busy && !this.pickerBusy, onRetry: (): void => { this.refreshFiles(); } })
-      }
-      if (this.errorText !== this.model.directoryErrorText) { WorkbenchNotice({ text: this.errorText, warning: true }) }
-      if (this.errorText.length === 0) { WorkbenchNotice({ text: this.model.actionNotice }) }
-    }.width('100%').padding({ top: 4, bottom: 8 }).alignItems(HorizontalAlign.Start)
+    }.width('100%').padding({ left: WorkbenchMetrics.pageMargin, right: WorkbenchMetrics.pageMargin })
+      .position({ x: 0, y: this.topInset })
+      .onAreaChange((_old: Area, area: Area): void => {
+        const height = this.showLockBanner() || this.showUnknownBanner() || this.refreshedCount !== undefined ? Number(area.height) : 0;
+        if (height !== this.bannerHeight) { this.bannerHeight = height; }
+      })
   }
 
   @Builder
@@ -210,7 +198,13 @@ export struct FileStationPage {
       Refresh({ refreshing: $$this.refreshing }) {
       List({ space: 0, scroller: this.scroller }) {
         ListItemGroup({ header: this.listHeader, footer: this.listFooter, space: this.grid && this.pickerMode.length === 0 ? 12 : 0 }) {
-        if (!this.model.busy && this.visibleEntries().length === 0 && this.model.errorText.length === 0 && this.errorText.length === 0) {
+        if (this.active && this.model.directoryErrorText.length > 0 && this.visibleEntries().length === 0) {
+          ListItem() {
+            WorkbenchServiceError({ message: this.model.directoryErrorText, title: $r('app.string.file_list_unavailable'),
+              retainedContent: false, managementAvailable: false,
+              available: !this.model.busy && !this.pickerBusy, onRetry: (): void => { this.refreshFiles(); } })
+          }
+        } else if (!this.model.busy && this.visibleEntries().length === 0 && this.model.errorText.length === 0 && this.errorText.length === 0) {
           ListItem() {
             this.emptyState($r('sys.symbol.folder'), this.pickerMode.length > 0 ? '没有可浏览的文件夹' : '此位置为空',
               this.pickerMode.length > 0 ? '当前目录下没有可选择的子文件夹。' : '当前目录没有可显示的文件或文件夹。')
@@ -248,7 +242,7 @@ export struct FileStationPage {
         }).key((entry: NasFileEntry): string => this.model.address + ':' + this.model.account + ':' + entry.path).virtualScroll()
         }
       }.width('100%').height('100%').scrollBar(BarState.Auto)
-        .contentStartOffset(this.topInset).contentEndOffset(this.bottomInset)
+        .contentStartOffset(this.topInset + this.bannerHeight).contentEndOffset(this.bottomInset)
         .lanes(this.grid && this.pickerMode.length === 0 ? workbenchFileGridColumns(this.listWidth) : 1, this.grid ? 12 : 0)
         .padding({ left: this.grid ? WorkbenchMetrics.pageMargin : 0, right: this.grid ? WorkbenchMetrics.pageMargin : 0 })
         .onAreaChange((_old: Area, area: Area): void => { this.resizeList(Number(area.width)); })
@@ -271,6 +265,7 @@ export struct FileStationPage {
         }.width('100%').height('100%').padding({ top: this.topInset, bottom: this.bottomInset })
           .justifyContent(FlexAlign.Center).hitTestBehavior(HitTestMode.None)
       }
+      this.fixedBanners()
     }.width('100%').layoutWeight(1)
     }.width('100%').height('100%')
       .backgroundColor($r('app.color.workbench_background'))

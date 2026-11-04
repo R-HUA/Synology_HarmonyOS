@@ -1,10 +1,13 @@
 import { common } from '@kit.AbilityKit';
-import { ComponentContent, curves, DrawableDescriptor, LengthMetrics, SymbolGlyphModifier, uiMaterial, window,
+import { ButtonModifier, ColorMetrics, ComponentContent, curves, DrawableDescriptor, LengthMetrics, SymbolGlyphModifier, uiMaterial, window,
   ToolBarV2, ToolBarV2Item, ToolBarV2ItemText, ToolBarV2ItemState, ToolBarV2SymbolGlyph } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { fileUri } from '@kit.CoreFileKit';
-import { HdsNavigation, HdsSideBar, HdsNavigationTitleMode, HdsNavDestination, HdsTabs, HdsTabsController, SystemMaterialParams, IconStyleMode, TextStyleMode, ScrollEffectType, HdsNavigationMenuItemOptions, HdsSnackBar, SnackBarOperationType } from '@kit.UIDesignKit';
+import { HdsNavigation, HdsSideBar, HdsNavigationTitleMode, HdsNavDestination, HdsTabs, HdsTabsController, SystemMaterialParams, IconStyleMode, TextStyleMode, ScrollEffectType, HdsNavigationMenuItemOptions, HdsSnackBar, SnackBarOperationType,
+  HdsActionBar, ActionBarButton, BlurStrategy } from '@kit.UIDesignKit';
 import { NasFailure, NasFileEntry } from '../core/domain/DsmProtocol';
+import type { SharedUploadInbox } from '../features/sharing/SharedUploadInbox';
+import type { FileTaskItem } from '../core/domain/FileOperations';
 import { DriveEntry, DriveEntryKind, DriveView, driveViewLabel } from '../core/domain/DriveProtocol';
 import { DriveUploadReview, DriveTransferModePicker } from '../features/drive/DriveTransferUi';
 import type { DriveAction } from '../core/domain/DriveActionProtocol';
@@ -31,7 +34,7 @@ import { TaskScope, TaskRecordView, taskRecords, taskEnded } from '../core/domai
 import { DownloadSubmitResult } from '../core/domain/DownloadSubmitResult';
 import { TaskPage } from '../features/tasks/TaskPage';
 import { TaskPageState } from '../features/tasks/TaskPageState';
-import { ConnectionViewModel } from '../features/connection/ConnectionViewModel';
+import { ConnectionViewModel, FileOperationFeedback } from '../features/connection/ConnectionViewModel';
 import { NasConnectionAddressPage } from '../features/connection/ConnectionAddressPage';
 import { NasConnectionAddress } from '../core/domain/ConnectionRoutes';
 import { NasSystemControlPage } from '../features/control/SystemControlPage';
@@ -70,6 +73,29 @@ import { PhotoModulePage } from '../features/photos/PhotoModulePage';
 import type { PhotoLibrarySection } from '../features/photos/PhotoLibrary';
 
 type FileSelectionAction = 'share' | 'copy' | 'move' | 'delete' | 'download';
+/** 选择位置页的用途；照片备份走照片模块自己的相册目标页，不在此列。 */
+type DirectoryPickerMode = '' | 'copy' | 'move' | 'upload' | 'share-inbox' | 'save';
+/** hidden：无权限或接口不支持，直接不出现；disabled：暂时不可用，置灰但可点，点后 Toast 说明原因。 */
+type SelectionActionState = 'hidden' | 'disabled' | 'enabled';
+
+function fileOperationVerb(operation: string): string {
+  return operation === 'delete' ? '删除' : operation === 'copy' ? '复制' : operation === 'move' ? '移动' :
+    operation === 'rename' ? '重命名' : operation === 'createFolder' ? '新建文件夹' : '操作';
+}
+
+function folderName(path: string | undefined): string {
+  if (path === undefined || path.length === 0) { return ''; }
+  return path.substring(path.lastIndexOf('/') + 1);
+}
+
+/** 标题里的文件名过长时截断中间，保留扩展名。 */
+function middleEllipsis(name: string, limit: number = 18): string {
+  if (name.length <= limit) { return name; }
+  const head = Math.ceil((limit - 1) / 2);
+  return name.substring(0, head) + '…' + name.substring(name.length - (limit - 1 - head));
+}
+
+function trimSentence(text: string): string { return text.replace(/[。.\s]+$/, ''); }
 
 /** 转交分栏后的退出动画不能清理仍在阅读的笔记。 */
 class NoteDetailRoute {
@@ -102,6 +128,7 @@ struct Index {
   @Local private observedQueue: TransferQueue = this.model.queue;
   @Local private observedDriveTransfers: DriveTransferModel = this.model.driveTransfers;
   @Local private observedDriveBrowser: DriveBrowserModel = this.model.drive;
+  @Local private observedSharedInbox: SharedUploadInbox = this.model.sharedInbox;
   @Local private transferLiveView: TransferLiveView = new TransferLiveView();
   @Local private activeTab: number = 0;
   @Local private module: WorkbenchModule = 'root';
@@ -125,7 +152,12 @@ struct Index {
   private tabStore: ModuleTabStore = new ModuleTabStore();
   @Local private preferences: WorkbenchSettings = new WorkbenchSettings();
   @Local private appearanceMenuVisible: boolean = false;
-  @Local private pickerMode: string = '';
+  @Local private pickerMode: DirectoryPickerMode = '';
+  @Local private pickerEntries: NasFileEntry[] = [];
+  /** 多选底栏实测高度，用于列表底部留白。 */
+  @Local private selectionBarHeight: number = 72;
+  /** 进入选择位置页前文件列表的滚动位置；选择页与文件页共用目录状态，返回后按此还原。 */
+  private pickerScrollOffset: number = 0;
   @Local private navigationInset: number = 0;
   @Local private statusInset: number = 0;
   /** 启动恢复期间只呈现加载页；恢复结束后才显示登录表单或主界面。 */
@@ -198,7 +230,6 @@ struct Index {
   @Local private selectedEntry: NasFileEntry | undefined = undefined;
   @Local private formName: string = '';
   @Local private formSubmitting: boolean = false;
-  @Local private pendingEntries: NasFileEntry[] = [];
   @Local private fileSelecting: boolean = false;
   @Local private driveSelecting: boolean = false;
   @Local private selectedDriveIds: string[] = [];
@@ -206,7 +237,6 @@ struct Index {
   @Local private driveDetailVisible: boolean = false;
   @Local private selectionMenuVisible: boolean = false;
   @Local private selectedFiles: NasFileEntry[] = [];
-  @Local private pendingOperation: string = '';
   @Local private transferSubmitting: boolean = false;
   @Local private transferErrorText: string = '';
   private titleMenuContent: ComponentContent<TitleMenuItem[]> | undefined = undefined;
@@ -328,13 +358,14 @@ struct Index {
       if (this.navStack.getAllPathName().slice(-1)[0] === 'drive-search') { this.exitDriveSearch(); return true; }
       if (this.pickerMode.length > 0 && this.navStack.getAllPathName().slice(-1)[0] === 'directory-picker') {
         if (this.backup.submitting) { return true; }
-        if (this.model.directory.length > 0) { if (!this.model.busy) { this.model.goBack(); } return true; }
+        if (this.model.directory.length > 0 && this.model.directory !== this.model.directoryPickOrigin) {
+          if (!this.model.busy) { this.model.goBack(); } return true;
+        }
         this.cancelDirectoryPicker(); return true;
       }
       this.navStack.pop(); return true;
     }
     if (this.module === 'root' && this.activeTab === 1 && this.fileSelecting) { this.cancelFileSelection(); return true; }
-    if (this.module === 'root' && this.activeTab === 1 && this.pendingEntries.length > 0) { this.pendingEntries = []; this.pendingOperation = ''; return true; }
     if (this.model.authenticated && this.module === 'drive') {
       if (this.driveSelecting) { this.cancelDriveSelection(); return true; }
       if (this.driveViewMatches() && this.model.drive.trail.length > 1 && this.model.drive.canGoUp()) { if (!this.model.drive.busy) { this.model.drive.goUp(); } return true; }
@@ -366,6 +397,7 @@ struct Index {
       this.photoSpace = PhotosSpace.Personal; this.albumSpace = PhotosSpace.Personal; this.sharedSpace = PhotosSpace.Shared;
       this.backup.reset();
       this.pickerMode = '';
+      this.model.dismissFileFeedback();
       this.extensionsOpened = false; this.downloadsVisible = false;
       this.packageDestination = '';
       this.notePreviewAttachment = undefined; this.notePreviewUri = ''; this.notePreviewError = '';
@@ -376,9 +408,8 @@ struct Index {
       this.sheetVisible = false;
       this.selectedEntry = undefined;
       this.deviceInfo = [];
-      this.pendingEntries = [];
+      this.pickerEntries = [];
       this.cancelFileSelection();
-      this.pendingOperation = '';
       this.formName = '';
       this.transferErrorText = '';
       this.deviceArtworkPath = '';
@@ -425,20 +456,238 @@ struct Index {
     }
     if (kind === 'delete') {
       const entries = this.selectedFiles.slice();
+      // 进行中由底栏上方进度条承载，结果由 fileFeedback 统一给出 Toast 或弹窗，不再自动跳到任务页。
       this.getUIContext().showAlertDialog({ title: $r('app.string.file_delete_selected'),
         message: $r('app.string.file_delete_selected_confirm', entries.length),
         primaryButton: { value: $r('app.string.action_cancel'), action: (): void => {} },
-        secondaryButton: { value: $r('app.string.file_delete'), action: (): void => {
-          this.model.deleteEntries(entries).then((result): void => {
-            if (result !== 'failed') { this.cancelFileSelection(); }
-            if (result === 'pending') { this.fileTasks.locate(''); this.openModuleTasks('files'); }
-          });
+        secondaryButton: { value: $r('app.string.file_delete'), fontColor: $r('sys.color.warning'), action: (): void => {
+          this.cancelFileSelection();
+          this.model.deleteEntries(entries);
         } } });
-    } else {
-      this.pendingEntries = this.selectedFiles.slice();
-      this.pendingOperation = kind;
+    } else if (kind === 'copy' || kind === 'move') {
+      const entries = this.selectedFiles.slice();
       this.cancelFileSelection();
+      this.openDirectoryPicker(kind, entries);
     }
+  }
+
+  // ---- 选择位置页 ----
+
+  private openDirectoryPicker(mode: DirectoryPickerMode, entries: NasFileEntry[] = []): void {
+    if (mode.length === 0 || this.model.busy || this.pickerMode.length > 0) { return; }
+    this.sheetVisible = false;
+    this.pickerEntries = entries;
+    this.pickerMode = mode;
+    try { this.pickerScrollOffset = this.filesScroller.currentOffset().yOffset; } catch { this.pickerScrollOffset = 0; }
+    this.model.beginDirectoryPick();
+    this.navStack.pushPathByName('directory-picker', mode);
+  }
+
+  private pickerSubject(): string {
+    if (this.pickerMode === 'share-inbox') {
+      const files = this.model.sharedInbox.files;
+      return files.length === 1 ? middleEllipsis(files[0].fileName) : this.model.sharedInbox.pendingCount.toString() + ' 个文件';
+    }
+    return this.pickerEntries.length === 1 ? middleEllipsis(this.pickerEntries[0].name) : this.pickerEntries.length.toString() + ' 项';
+  }
+
+  private pickerTitle(): string {
+    switch (this.pickerMode) {
+      case 'copy': return '复制 ' + this.pickerSubject() + ' 到';
+      case 'move': return '移动 ' + this.pickerSubject() + ' 到';
+      case 'share-inbox': return '上传 ' + this.pickerSubject() + ' 到';
+      case 'upload': return '上传到';
+      default: return '保存到';
+    }
+  }
+
+  private pickerConfirmLabel(): string {
+    switch (this.pickerMode) {
+      case 'copy': return '复制到此处';
+      case 'move': return '移动到此处';
+      case 'upload': case 'share-inbox': return '上传到此处';
+      default: return '保存到此处';
+    }
+  }
+
+  /** 当前目录不能作为目标的原因；空串表示可以确认。 */
+  private pickerInvalidReason(): string {
+    const directory = this.model.directory;
+    if (directory.length === 0) { return '请进入一个共享文件夹'; }
+    if (this.pickerMode === 'copy' || this.pickerMode === 'move') {
+      const verb = this.pickerMode === 'copy' ? '复制' : '移动';
+      if (this.pickerEntries.some((entry: NasFileEntry): boolean => entry.isDirectory &&
+        (directory === entry.path || directory.startsWith(entry.path + '/')))) {
+        return '不能' + verb + '到自身或其子文件夹';
+      }
+      if (this.pickerEntries.some((entry: NasFileEntry): boolean =>
+        !workbenchCanUseDestination(entry.path, entry.isDirectory, directory))) {
+        return '已在此文件夹中';
+      }
+    }
+    return '';
+  }
+
+  private pickerBusyReason(): string {
+    if (this.model.busy) { return '正在加载，请稍候'; }
+    if ((this.pickerMode === 'copy' || this.pickerMode === 'move') && !this.model.fileTaskStartable) {
+      return this.model.fileTaskBlockedText;
+    }
+    if ((this.pickerMode === 'upload' || this.pickerMode === 'share-inbox') &&
+      (!this.model.queue.ready || this.model.queue.busy || this.transferSubmitting || this.model.sharedInbox.receiving)) {
+      return '传输队列暂不可用，请稍后再试';
+    }
+    return '';
+  }
+
+  private pickerSubtitle(): string {
+    const reason = this.pickerInvalidReason();
+    return reason.length > 0 ? reason : this.model.directory;
+  }
+
+  private pickerCanCreateFolder(): boolean {
+    return this.model.directory.length > 0 && !this.model.busy && this.model.supports('SYNO.FileStation.CreateFolder');
+  }
+
+  /** 关闭或确认后恢复进入前的目录与分页，再把列表滚回原位置。 */
+  private leaveDirectoryPicker(): boolean {
+    if (!this.model.endDirectoryPick()) { this.showTitleMenuError('正在加载，请稍候'); return false; }
+    const offset = this.pickerScrollOffset;
+    this.pickerMode = ''; this.pickerEntries = [];
+    this.navStack.pop();
+    setTimeout((): void => { this.filesScroller.scrollTo({ xOffset: 0, yOffset: offset, animation: false }); }, 0);
+    return true;
+  }
+
+  private confirmDirectoryPicker(): void {
+    const reason = this.pickerInvalidReason().length > 0 ? this.pickerInvalidReason() : this.pickerBusyReason();
+    if (reason.length > 0) { this.showTitleMenuError(reason); return; }
+    const mode = this.pickerMode;
+    const target = this.model.directory;
+    const entries = this.pickerEntries.slice();
+    if (!this.leaveDirectoryPicker()) { return; }
+    if (mode === 'copy') { this.model.copyEntries(entries, target); }
+    else if (mode === 'move') { this.model.moveEntries(entries, target); }
+    else if (mode === 'upload') { this.runTransfer(async (): Promise<void> => { await this.model.uploadFiles(target); }); }
+    else if (mode === 'share-inbox') { this.runTransfer(async (): Promise<void> => { await this.model.uploadSharedFiles(target); }); }
+    else if (mode === 'save') { this.model.extensions.setDownloadDestination(target.slice(1)); }
+  }
+
+  @Builder
+  pickerPrimaryButton() {
+    Button(this.pickerConfirmLabel()).type(ButtonType.Capsule).buttonStyle(ButtonStyleMode.EMPHASIZED)
+      .height(40).width('100%').fontSize(16)
+      .opacity(this.pickerInvalidReason().length > 0 || this.pickerBusyReason().length > 0 ? 0.4 : 1)
+      .accessibilityText(this.pickerConfirmLabel())
+      .onClick((): void => { this.confirmDirectoryPicker(); })
+  }
+
+  // ---- 多选底栏 ----
+
+  private selectionActionState(action: FileSelectionAction | 'more'): SelectionActionState {
+    if (action === 'more') { return this.fileSelectionMenuItems().length > 0 ? 'enabled' : 'hidden'; }
+    if (!this.fileSelectionActionSupported(action)) { return 'hidden'; }
+    return this.fileSelectionActionAllowed(action) ? 'enabled' : 'disabled';
+  }
+
+  /** 权限与接口层面的支持：不支持时隐藏，而不是置灰。 */
+  private fileSelectionActionSupported(action: FileSelectionAction): boolean {
+    if (this.module !== 'drive') {
+      if (action === 'share') { return this.model.supports('SYNO.FileStation.Sharing') && this.model.extensions.canWrite('fileSharing'); }
+      if (action === 'download') { return this.model.supports('SYNO.FileStation.Download'); }
+      return this.model.directory.length > 0 && this.model.supports(action === 'delete' ? 'SYNO.FileStation.Delete' : 'SYNO.FileStation.CopyMove');
+    }
+    if (action === 'share') { return this.model.driveSharing.available; }
+    if (action === 'download') { return true; }
+    return this.model.driveActions.available;
+  }
+
+  private selectionDisabledReason(action: FileSelectionAction): string {
+    if (this.selectionCount() === 0) { return '请先选择项目'; }
+    if (this.model.busy || this.module === 'drive' && this.model.drive.busy) { return '正在加载，请稍候'; }
+    if (this.module !== 'drive') {
+      if ((action === 'copy' || action === 'move' || action === 'delete') && this.model.fileTasksLockReason.length > 0) {
+        return '文件写入已暂停：' + this.model.fileTasksLockReason;
+      }
+      if ((action === 'copy' || action === 'move' || action === 'delete') && !this.model.fileTaskStartable) {
+        return this.model.fileTaskBlockedText;
+      }
+      if (action === 'download' && this.selectedFiles.some((entry: NasFileEntry): boolean => entry.isDirectory)) {
+        return '选中了文件夹，文件夹不能直接下载';
+      }
+      if (action === 'download') { return '下载队列暂不可用，请稍后再试'; }
+    } else {
+      if (action === 'download') { return '只有可下载的文件能直接下载'; }
+      if (this.model.driveActions.hasPending || this.model.driveActions.busy) { return '还有 Drive 操作未完成'; }
+    }
+    return '当前所选项目不支持此操作';
+  }
+
+  private selectionActionTap(action: FileSelectionAction): void {
+    if (this.selectionActionState(action) === 'enabled') { this.fileSelectionAction(action); }
+    else { this.showTitleMenuError(this.selectionDisabledReason(action)); }
+  }
+
+  private selectionLabel(action: FileSelectionAction | 'more'): Resource {
+    switch (action) {
+      case 'download': return $r('app.string.preview_download');
+      case 'copy': return $r('app.string.file_selection_copy');
+      case 'move': return $r('app.string.preview_move');
+      case 'delete': return $r('app.string.preview_delete');
+      case 'share': return $r('app.string.file_selection_share');
+      default: return $r('app.string.file_selection_more');
+    }
+  }
+
+  private selectionIcon(action: FileSelectionAction | 'more'): Resource {
+    switch (action) {
+      case 'download': return $r('sys.symbol.arrow_down_to_line');
+      case 'copy': return $r('sys.symbol.square_and_square');
+      case 'move': return $r('sys.symbol.arrow_right_folder_circle');
+      case 'delete': return $r('sys.symbol.trash');
+      case 'share': return $r('sys.symbol.share');
+      default: return $r('sys.symbol.more');
+    }
+  }
+
+  /** 置灰按钮保持可点击，仅降低不透明度；点击后给出原因，避免“点了没反应”。 */
+  private actionBarButton(label: Resource | string, icon: Resource, dimmed: boolean, onClick: () => void,
+    primary: boolean = false): ActionBarButton {
+    return new ActionBarButton({ enabled: true, onClick: onClick,
+      baseIconSymbolGlyphModifier: new SymbolGlyphModifier(icon),
+      iconFillColor: primary ? undefined : ColorMetrics.resourceColor($r('sys.color.icon_primary')),
+      accessibilityText: label, hoverTips: label,
+      buttonModifier: new ButtonModifier().opacity(dimmed ? 0.4 : 1) });
+  }
+
+  private selectionBarButton(action: FileSelectionAction | 'more', primary: boolean = false): ActionBarButton {
+    return this.actionBarButton(this.selectionLabel(action), this.selectionIcon(action),
+      this.selectionActionState(action) === 'disabled', (): void => {
+        if (action === 'more') { this.selectionMenuVisible = true; } else { this.selectionActionTap(action); }
+      }, primary);
+  }
+
+  private selectionButtons(actions: (FileSelectionAction | 'more')[]): ActionBarButton[] {
+    return actions.filter((action: FileSelectionAction | 'more'): boolean => this.selectionActionState(action) !== 'hidden')
+      .map((action: FileSelectionAction | 'more'): ActionBarButton => this.selectionBarButton(action));
+  }
+
+  /** 全选图标在“全选已加载项”和“取消全选”之间切换。 */
+  private allLoadedSelected(): boolean {
+    const total = this.module === 'drive' ? this.model.drive.entries.length : this.model.entries.length;
+    return total > 0 && this.selectionCount() >= total;
+  }
+
+  private toggleSelectAll(): void {
+    if (this.model.busy || this.module === 'drive' && this.model.drive.busy) { return; }
+    if (this.allLoadedSelected()) {
+      if (this.module === 'drive') { this.selectedDriveIds = []; } else { this.selectedFiles = []; }
+      return;
+    }
+    this.selectLoadedFiles();
+    const more = this.module === 'drive' ? this.model.drive.entries.length < (this.model.drive.total ?? 0) :
+      this.model.filesMore;
+    if (more) { this.showTitleMenuError('已选择已加载的 ' + this.selectionCount().toString() + ' 项'); }
   }
 
   @Monitor('model.deviceModel')
@@ -491,7 +740,8 @@ struct Index {
       if (action === 'share') { return this.model.supports('SYNO.FileStation.Sharing') && this.model.extensions.canWrite('fileSharing'); }
       if (action === 'download') { return this.model.supports('SYNO.FileStation.Download') && this.model.queue.ready &&
         !this.model.queue.busy && this.selectedFiles.every((entry: NasFileEntry): boolean => !entry.isDirectory); }
-      return this.model.supports(action === 'delete' ? 'SYNO.FileStation.Delete' : 'SYNO.FileStation.CopyMove');
+      return this.model.fileTaskStartable &&
+        this.model.supports(action === 'delete' ? 'SYNO.FileStation.Delete' : 'SYNO.FileStation.CopyMove');
     }
     const entries = this.selectedDriveEntries();
     if (this.model.drive.busy || entries.length !== this.selectedDriveIds.length) { return false; }
@@ -522,12 +772,6 @@ struct Index {
     } else { await this.prepareDriveAction(entries[0], action, entries); }
   }
 
-  private selectionToolbarItem(label: Resource, icon: Resource, action: FileSelectionAction | 'more'): ToolBarV2Item {
-    return this.toolbarButton(label, icon, this.fileSelectionActionAllowed(action), (): void => {
-      if (action === 'more') { this.selectionMenuVisible = true; } else { this.fileSelectionAction(action); }
-    });
-  }
-
   private toolbarButton(label: Resource, icon: Resource, available: boolean, action: () => void): ToolBarV2Item {
     return new ToolBarV2Item({ content: new ToolBarV2ItemText({ text: label }),
       icon: new ToolBarV2SymbolGlyph({ normal: new SymbolGlyphModifier(icon) }),
@@ -540,29 +784,48 @@ struct Index {
 
   @Builder
   fileSelectionToolbar() {
-    if (this.photoSelectionActive()) { this.photoSelectionBar() } else {
-    ToolBarV2({ toolBarList: [
-      this.selectionToolbarItem($r('app.string.file_selection_share'), $r('sys.symbol.share'), 'share'),
-      this.selectionToolbarItem($r('app.string.file_selection_copy'), $r('sys.symbol.square_and_square'), 'copy'),
-      this.selectionToolbarItem($r('app.string.preview_delete'), $r('sys.symbol.trash'), 'delete'),
-      this.selectionToolbarItem($r('app.string.file_selection_more'), $r('sys.symbol.more'), 'more')
-    ] }).bindMenu(this.selectionMenuVisible, this.fileSelectionMenu(), {
-      placement: Placement.TopRight, onDisappear: (): void => { this.selectionMenuVisible = false; }
-    })
-    }
+    if (this.photoSelectionActive()) { this.photoSelectionBar() }
+  }
+
+  /** 文件与 Drive 多选共用：浮在内容之上，背板模糊透出下方列表。 */
+  @Builder
+  selectionActionBar(floating: boolean) {
+    if (floating) {
+      // 不占布局：浮在页签内容之上，列表底部按实测高度留白。
+      Column() { this.selectionActionBarContent() }.width('100%').position({ left: 0, bottom: 0 })
+    } else { this.selectionActionBarContent() }
+  }
+
+  @Builder
+  selectionActionBarContent() {
+    Column() {
+      HdsActionBar({ primaryButton: this.selectionActionState('move') === 'hidden' ? undefined : this.selectionBarButton('move', true),
+        startButtons: this.selectionButtons(['download', 'copy']),
+        endButtons: this.selectionButtons(['delete', 'more']),
+        isExpand: true, blurStrategy: BlurStrategy.ENABLE })
+        .bindMenu(this.selectionMenuVisible, this.fileSelectionMenu(), {
+          placement: Placement.TopRight, onDisappear: (): void => { this.selectionMenuVisible = false; }
+        })
+    }.width('100%').padding({ bottom: this.navigationInset })
+      .onAreaChange((_old: Area, area: Area): void => {
+        const height = Number(area.height) - this.navigationInset;
+        if (height > 0 && height !== this.selectionBarHeight) { this.selectionBarHeight = height; }
+      })
   }
 
   @Builder
   fileSelectionMenu() { titleMenu(this.fileSelectionMenuItems()) }
 
+  /** 更多：重命名、详情（仅单选）与创建分享链接；无权限的项不出现。 */
   private fileSelectionMenuItems(): TitleMenuItem[] {
-    const items = [new TitleMenuItem(this.previewText($r('app.string.preview_move')), this.fileSelectionActionAllowed('move'),
-      (): void => { this.fileSelectionAction('move'); }),
-      new TitleMenuItem(this.previewText($r('app.string.preview_download')), this.fileSelectionActionAllowed('download'),
-        (): void => { this.fileSelectionAction('download'); })];
+    const items: TitleMenuItem[] = [];
     if (this.selectionCount() === 1) {
       const single = this.module === 'drive' ? this.driveEntryActions(this.selectedDriveEntries()[0]) : this.fileEntryActions(this.selectedFiles[0]);
-      items.push(...single.filter((item: TitleMenuItem): boolean => !['share', 'copy', 'move', 'delete', 'download'].includes(item.id)));
+      items.push(...single.filter((item: TitleMenuItem): boolean => item.id === 'rename' || item.id === 'detail'));
+    }
+    if (this.fileSelectionActionSupported('share')) {
+      items.push(new TitleMenuItem(this.previewText($r('app.string.file_action_share_link')), true,
+        (): void => { this.selectionActionTap('share'); }, 'share'));
     }
     return items;
   }
@@ -787,14 +1050,7 @@ struct Index {
   private chooseDownloadDirectory(): void {
     if (this.model.busy || this.model.drive.busy) { return; }
     this.model.extensions.downloadFormRequested = true;
-    this.pickerMode = 'download';
-    this.navStack.pushPathByName('directory-picker', 'download');
-  }
-
-  private useDownloadDirectory(): void {
-    if (this.model.busy || this.model.directory.length === 0) { return; }
-    this.model.extensions.setDownloadDestination(this.model.directory.slice(1));
-    this.pickerMode = ''; this.navStack.pop();
+    this.openDirectoryPicker('save');
   }
 
   private activeScrollers(): Scroller[] {
@@ -859,7 +1115,7 @@ struct Index {
   }
 
   private bottomInset(): number {
-    if (this.fileSelectionActive()) { return 16; }
+    if (this.fileSelectionActive()) { return this.selectionBarHeight + this.navigationInset + 8; }
     if (this.module === 'photos' && this.model.photoLibrary.selecting) { return 16; }
     return this.windowWidth >= 840 ? this.navigationInset + 16 :
       workbenchBottomInset(this.floatingBarBottomMargin(), 56 + (this.hasTransferMiniBar() ? 56 : 0));
@@ -886,6 +1142,15 @@ struct Index {
       !this.fileSelectionActive() && !(this.module === 'photos' && this.model.photoLibrary.selecting);
   }
 
+  /** 唯一进行中的是文件任务时，进度条直接写“正在删除 N 项…”。 */
+  private fileTaskProgressText(): string {
+    const current = this.currentTransfer();
+    if (current === undefined || current.model !== 'file' || this.activeTransferCount() !== 1) { return ''; }
+    const item = this.model.fileTasks.find((task: FileTaskItem): boolean => 'file:' + task.id === current.key);
+    if (item === undefined || item.state !== 'pending') { return ''; }
+    return '正在' + fileOperationVerb(item.operation) + ' ' + item.sources.length.toString() + ' 项…';
+  }
+
   private currentTransfer(): TaskRecordView | undefined {
     return taskRecords('root', this.model.queue.items, this.model.driveTransfers.items, this.model.fileTasks, this.model.driveActions.items)
       .find((record: TaskRecordView): boolean => !taskEnded(record.state));
@@ -899,7 +1164,11 @@ struct Index {
           Progress({ value: this.currentTransfer()?.progress ?? 0, total: 100, type: ProgressType.Ring }).width(28).height(28)
         } else { SymbolGlyph($r('sys.symbol.arrow_down_circle')).fontSize(24).fontColor([$r('sys.color.icon_emphasize')]) }
         Column({ space: 2 }) {
-          Text($r('app.string.global_transfer_count', this.activeTransferCount())).fontSize(14).fontColor($r('sys.color.font_primary'))
+          if (this.fileTaskProgressText().length > 0) {
+            Text(this.fileTaskProgressText()).fontSize(14).fontColor($r('sys.color.font_primary'))
+          } else {
+            Text($r('app.string.global_transfer_count', this.activeTransferCount())).fontSize(14).fontColor($r('sys.color.font_primary'))
+          }
           if (this.currentTransfer()?.bytesPerSecond !== undefined) {
             Text($r('app.string.transfer_speed_value', workbenchBytes(this.currentTransfer()?.bytesPerSecond ?? 0)))
               .fontSize(12).fontColor($r('sys.color.font_secondary'))
@@ -1065,14 +1334,13 @@ struct Index {
     this.getUIContext().showAlertDialog({ title: entry.isDirectory ? '删除文件夹' : '删除文件',
       message: '确认删除“' + entry.name + '”？' + (entry.isDirectory ? '文件夹内的内容也会被删除。' : ''),
       primaryButton: { value: '取消', action: (): void => {} },
-      secondaryButton: { value: '删除', action: (): void => {
+      secondaryButton: { value: '删除', fontColor: $r('sys.color.warning'), action: (): void => {
         this.sheetVisible = false;
         this.model.deleteEntry(entry).then((result): void => {
           if (preview) {
             if (this.model.fileOriginal.fileEntry !== entry) { return; }
             if (result !== 'failed' && this.navStack.getAllPathName().slice(-1)[0] === 'file-preview') { this.navStack.pop(); }
           }
-          if (result === 'pending') { this.fileTasks.locate(''); this.openModuleTasks('files'); }
         });
       } } });
   }
@@ -1086,22 +1354,62 @@ struct Index {
   }
 
   private chooseDestination(entry: NasFileEntry, operation: string): void {
-    this.sheetVisible = false;
-    this.pendingEntries = [entry];
-    this.pendingOperation = operation;
+    if (operation === 'copy' || operation === 'move') { this.openDirectoryPicker(operation, [entry]); }
   }
 
-  private destinationAllowed(): boolean {
-    return this.pendingEntries.length > 0 && this.pendingEntries.every((entry: NasFileEntry): boolean =>
-      workbenchCanUseDestination(entry.path, entry.isDirectory, this.model.directory));
+  // ---- 文件操作反馈 ----
+
+  /** 视图模型只发布结构化反馈，这里决定用 Toast 还是弹窗承载。 */
+  @Monitor('model.fileFeedback')
+  private fileFeedbackChanged(): void {
+    const feedback = this.model.fileFeedback;
+    if (feedback === undefined) { return; }
+    if (feedback.kind === 'unsent') { this.showUnsentDialog(feedback); return; }
+    this.model.dismissFileFeedback();
+    if (feedback.kind === 'failed') { this.showFailedDialog(feedback); }
+    else if (feedback.kind === 'blocked') { this.showTitleMenuError(feedback.reason); }
+    else { this.showTitleMenuError(this.completedText(feedback)); }
   }
 
-  private async applyDestination(): Promise<void> {
-    if (this.model.busy || !this.destinationAllowed()) { return; }
-    const result = this.pendingOperation === 'copy' ? await this.model.copyEntries(this.pendingEntries, this.model.directory) :
-      await this.model.moveEntries(this.pendingEntries, this.model.directory);
-    if (result !== 'failed') { this.pendingEntries = []; this.pendingOperation = ''; }
-    if (result === 'pending') { this.fileTasks.locate(''); this.openModuleTasks('files'); }
+  private completedText(feedback: FileOperationFeedback): string {
+    if (feedback.operation === 'copy' || feedback.operation === 'move') {
+      const name = folderName(feedback.target);
+      return '已' + fileOperationVerb(feedback.operation) + (name.length > 0 ? '到“' + name + '”' : ' ' + feedback.count.toString() + ' 项');
+    }
+    return '已' + fileOperationVerb(feedback.operation) + ' ' + feedback.count.toString() + ' 项';
+  }
+
+  private showUnsentDialog(feedback: FileOperationFeedback): void {
+    const verb = fileOperationVerb(feedback.operation);
+    this.getUIContext().showAlertDialog({ title: verb + '未执行',
+      message: feedback.count.toString() + ' 项文件没有发送到 NAS，原因：' + (feedback.reason.length > 0 ? trimSentence(feedback.reason) : '本地记录未能保存'),
+      autoCancel: false,
+      primaryButton: { value: '取消', action: (): void => { this.model.dismissFileFeedback(); } },
+      secondaryButton: { value: '重试', action: (): void => { this.model.retryFileFeedback(); } },
+      cancel: (): void => { this.model.dismissFileFeedback(); } });
+  }
+
+  private showFailedDialog(feedback: FileOperationFeedback): void {
+    const verb = fileOperationVerb(feedback.operation);
+    const partial = feedback.operation === 'delete' || feedback.operation === 'move' || feedback.operation === 'copy' ?
+      '部分文件可能已' + verb + '，请刷新后核对。' : '请刷新后核对。';
+    this.getUIContext().showAlertDialog({ title: verb + '失败',
+      message: trimSentence(feedback.reason.length > 0 ? feedback.reason : '服务端未完成操作') + '。' + partial,
+      primaryButton: { value: '关闭', action: (): void => {} },
+      secondaryButton: { value: '刷新列表', action: (): void => { this.model.refresh(); } } });
+  }
+
+  /** 分享进来的文件直接进入选择位置页，不再在首页放卡片。 */
+  @Monitor('observedSharedInbox.errorText')
+  private sharedInboxErrorChanged(): void {
+    if (this.model.sharedInbox.errorText.length > 0) { this.showTitleMenuError(this.model.sharedInbox.errorText); }
+  }
+
+  @Monitor('observedSharedInbox.files', 'model.authenticated')
+  private sharedInboxChanged(): void {
+    if (!this.model.authenticated || this.model.sharedInbox.pendingCount === 0 || this.pickerMode.length > 0) { return; }
+    if (this.module !== 'root') { this.exitModule(); }
+    this.openDirectoryPicker('share-inbox');
   }
 
   private sortLabel(): string {
@@ -1262,7 +1570,8 @@ struct Index {
 
   private cancelDirectoryPicker(): void {
     if (this.backup.submitting) { return; }
-    this.pickerMode = ''; this.navStack.pop();
+    const sharing = this.pickerMode === 'share-inbox';
+    if (this.leaveDirectoryPicker() && sharing) { this.model.discardSharedFiles(); }
   }
 
   private async loadTabSettings(): Promise<void> {
@@ -1326,9 +1635,11 @@ struct Index {
 
   private pageMenu(): HdsNavigationMenuItemOptions[] {
     if (this.fileSelectionActive()) {
-      return [{ content: { label: this.previewText($r('app.string.file_select_loaded')), type: TextStyleMode.NORMAL,
+      return [{ content: { label: this.previewText($r('app.string.file_select_loaded')),
+        icon: this.allLoadedSelected() ? $r('sys.symbol.checkmark_square_on_square_fill') : $r('sys.symbol.checkmark_square_on_square'),
+        type: IconStyleMode.SMALL,
         isEnabled: !this.model.busy && (this.module !== 'drive' || !this.model.drive.busy),
-        action: (): void => { this.selectLoadedFiles(); } } }];
+        action: (): void => { this.toggleSelectAll(); } } }];
     }
     if (this.module === 'drive') {
       const items: HdsNavigationMenuItemOptions[] = [];
@@ -1415,14 +1726,14 @@ struct Index {
     if (adding) {
       if (this.model.supports('SYNO.FileStation.Upload')) {
         items.push(new TitleMenuItem('上传文件', this.model.queue.ready && !this.model.queue.busy && !this.transferSubmitting,
-          (): void => { this.runTransfer(async (): Promise<void> => { await this.model.uploadFiles(); }); }));
+          (): void => { this.openDirectoryPicker('upload'); }));
       }
       if (this.model.supports('SYNO.FileStation.CreateFolder')) {
         items.push(new TitleMenuItem('新建文件夹', true, (): void => { this.openForm('create'); }));
       }
     } else {
       items.push(new TitleMenuItem(this.previewText(this.fileSelecting ? $r('app.string.file_cancel_selection') : $r('app.string.file_multi_select')),
-        this.model.directory.length > 0 && this.pendingEntries.length === 0 && this.model.entries.length > 0,
+        this.model.directory.length > 0 && this.model.entries.length > 0,
         (): void => { if (this.fileSelecting) { this.cancelFileSelection(); } else { this.fileSelecting = true; } }));
       if (this.model.directory.length > 0) {
         items.push(new TitleMenuItem(this.sortLabel(), true,
@@ -1995,7 +2306,7 @@ struct Index {
     else if (tab.id === 'files') {
       FileStationPage({ model: this.model, wide: this.windowWidth >= 600, scroller: this.filesScroller, topInset: this.contentTopInset(), bottomInset: this.bottomInset(),
         active: this.module === 'root' && this.activeTab === 1,
-        errorText: this.visibleError(), pendingEntries: this.pendingEntries, pendingOperation: this.pendingOperation, canUseDestination: this.destinationAllowed(),
+        errorText: this.visibleError(),
         selecting: this.fileSelecting, selectedPaths: this.selectedFiles.map((entry: NasFileEntry): string => entry.path),
         onToggleSelection: (entry: NasFileEntry): void => { this.toggleFileSelection(entry); },
         onBeginSelection: (entry: NasFileEntry): void => { this.fileSelecting = true; this.selectedFiles = [entry]; },
@@ -2004,7 +2315,7 @@ struct Index {
         onOpenForm: (kind: string, entry?: NasFileEntry): void => { this.fileEntryAction(kind, entry); },
         onOpenImage: (entry: NasFileEntry): void => { this.navStack.pushPathByName('file-preview', undefined); this.model.fileOriginal.openFile(entry); },
         onNavigateBreadcrumb: (target: string): void => { this.navigateBreadcrumb(target); },
-        onApplyDestination: (): void => { this.applyDestination(); }, onCancelDestination: (): void => { this.pendingEntries = []; this.pendingOperation = ''; } })
+        onOpenTasks: (): void => { this.fileTasks.locate(''); this.openModuleTasks('files'); } })
     } else if (tab.id === 'tasks') { this.taskPage(this.rootTasks, this.taskCategoryScrollers[this.rootTasks.categoryIndex], this.contentTopInset(), this.bottomInset()) }
     else { this.settingsView() }
   }
@@ -2493,21 +2804,34 @@ struct Index {
         .bindToScrollable([this.tabSettingsScroller])
     } else if (name === 'directory-picker') {
       HdsNavDestination() {
-        FileStationPage({ model: this.model, scroller: this.pickerScroller, topInset: 0, bottomInset: this.navigationInset + 16,
-          pickerMode: this.pickerMode, errorText: this.visibleError(),
-          canConfirm: this.model.directory.length > 0 && !this.model.busy,
-          onNavigateBreadcrumb: (target: string): void => { this.navigateBreadcrumb(target); },
-          onConfirm: (): void => { this.useDownloadDirectory(); },
-          onCancel: (): void => { this.cancelDirectoryPicker(); } })
+        Stack({ alignContent: Alignment.Bottom }) {
+          FileStationPage({ model: this.model, scroller: this.pickerScroller, topInset: 0,
+            bottomInset: this.selectionBarHeight + this.navigationInset + 8,
+            pickerMode: this.pickerMode, errorText: this.visibleError(),
+            onNavigateBreadcrumb: (target: string): void => { this.navigateBreadcrumb(target); } })
+          Column() {
+            HdsActionBar({ primaryButtonBuilder: (): void => { this.pickerPrimaryButton(); },
+              primaryButtonBuilderWidth: LengthMetrics.vp(160),
+              startButtons: this.pickerCanCreateFolder() || this.model.supports('SYNO.FileStation.CreateFolder') ?
+                [this.actionBarButton('新建文件夹', $r('sys.symbol.folder_badge_plus'), !this.pickerCanCreateFolder(), (): void => {
+                  if (this.pickerCanCreateFolder()) { this.openForm('create'); }
+                  else { this.showTitleMenuError(this.model.directory.length === 0 ? '请进入一个共享文件夹' : '正在加载，请稍候'); }
+                })] : [],
+              isExpand: true, blurStrategy: BlurStrategy.ENABLE })
+          }.width('100%').padding({ bottom: this.navigationInset })
+        }.width('100%').height('100%')
       }.backgroundColor($r('app.color.workbench_background'))
-        .titleBar({ enableComponentSafeArea: true, content: { backIcon: { icon: this.navigationBackSymbol(), type: IconStyleMode.SMALL }, title: { mainTitle: '下载保存目录' } } })
+        .titleBar({ enableComponentSafeArea: true, content: {
+          backIcon: { icon: new SymbolGlyphModifier($r('sys.symbol.xmark')).fontSize(24), type: IconStyleMode.SMALL,
+            action: (): void => { this.cancelDirectoryPicker(); } },
+          title: { mainTitle: this.pickerTitle(), subTitle: this.pickerSubtitle() },
+          menu: { value: this.model.supports('SYNO.FileStation.CreateFolder') ? [{ content: { label: '新建文件夹',
+            icon: $r('sys.symbol.folder_badge_plus'), type: IconStyleMode.SMALL, isEnabled: this.pickerCanCreateFolder(),
+            action: (): void => { this.openForm('create'); } } }] : [] } } })
         .bindToScrollable([this.pickerScroller])
-        .onBackPressed((): boolean => {
-          if (this.backup.submitting) { return true; }
-          if (this.model.directory.length > 0) { if (!this.model.busy) { this.model.goBack(); } return true; }
-          this.cancelDirectoryPicker(); return true;
-        })
-        .onDisAppear((): void => { this.pickerMode = ''; })
+        .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.BOTTOM])
+        .onBackPressed((): boolean => { return this.onBackPress(); })
+        .onDisAppear((): void => { this.model.endDirectoryPick(); this.pickerMode = ''; this.pickerEntries = []; })
     } else if (name === 'drive-search') {
       HdsNavDestination() {
         DriveModulePage({ model: this.model, tabId: 'search', expectedView: DriveView.Search, searchPage: true,
@@ -2537,7 +2861,7 @@ struct Index {
           style: { systemMaterialEffect: this.navigationMaterial,
             scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.GRADIENT_BLUR } } })
         .bindToScrollable([this.driveSearchScroller])
-        .toolbarConfiguration(this.fileSelectionToolbar, { barStyle: BarStyle.STANDARD }).hideToolBar(!this.driveSelecting)
+        .overlay(this.driveSearchSelectionBar(), { align: Alignment.Bottom })
         .onBackPressed((): boolean => { return this.onBackPress(); })
     } else if (name === 'drive-links') {
       HdsNavDestination() {
@@ -2892,53 +3216,9 @@ struct Index {
     }
   }
 
-  private sharedFileTitle(): string {
-    const inbox = this.model.sharedInbox;
-    if (inbox.files.length === 0) { return inbox.receiving ? '正在接收分享文件…' : '分享文件'; }
-    return inbox.files[0].fileName + (inbox.pendingCount > 1 ? ' 等 ' + inbox.pendingCount.toString() + ' 个文件' : '');
-  }
-
-  private confirmSharedUpload(): void {
-    this.getUIContext().showAlertDialog({ title: '上传分享文件',
-      message: '将 ' + this.model.sharedInbox.pendingCount.toString() + ' 个文件上传到 ' + this.model.directory + '。',
-      primaryButton: { value: '取消', action: (): void => {} },
-      secondaryButton: { value: '上传', action: (): void => {
-        this.runTransfer(async (): Promise<void> => { await this.model.uploadSharedFiles(); });
-      } } });
-  }
-
   @Builder
-  sharedInboxCard() {
-    if (this.model.sharedInbox.receiving || this.model.sharedInbox.pendingCount > 0 || this.model.sharedInbox.errorText.length > 0) {
-      Column({ space: 8 }) {
-        Text(this.sharedFileTitle()).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary')).width('100%')
-        if (this.model.sharedInbox.errorText.length > 0) {
-          Text(this.model.sharedInbox.errorText).fontSize(14).fontColor($r('sys.color.font_primary')).width('100%')
-        }
-        if (!this.model.authenticated) {
-          Text('登录后选择 NAS 文件夹即可上传。').fontSize(14).fontColor($r('sys.color.font_secondary')).width('100%')
-        } else {
-          Text(this.model.directory.length === 0 ? '请在文件页选择目标文件夹。' : '目标：' + this.model.directory)
-            .fontSize(14).fontColor($r('sys.color.font_secondary')).width('100%')
-        }
-        Flex({ wrap: FlexWrap.Wrap }) {
-          if (this.model.authenticated) {
-            Button(this.model.directory.length === 0 ? '选择目标文件夹' : '上传到此文件夹').constraintSize({ minHeight: WorkbenchMetrics.touchSize })
-              .buttonStyle(ButtonStyleMode.NORMAL)
-              .enabled(this.model.queue.ready && !this.model.sharedInbox.receiving && !this.model.queue.busy && !this.model.busy &&
-                !this.transferSubmitting && this.model.sharedInbox.pendingCount > 0)
-              .onClick((): void => {
-                if (this.model.directory.length === 0) { this.switchTab(1); }
-                else { this.confirmSharedUpload(); }
-              })
-          }
-          Button('取消接收').constraintSize({ minHeight: WorkbenchMetrics.touchSize }).buttonStyle(ButtonStyleMode.TEXTUAL)
-            .enabled(!this.model.sharedInbox.receiving && !this.model.queue.busy && !this.model.busy)
-            .onClick((): void => { this.model.discardSharedFiles(); })
-        }.width('100%')
-      }.width('100%').constraintSize({ maxWidth: 960 }).padding(16).borderRadius(WorkbenchMetrics.innerRadius)
-        .backgroundColor($r('app.color.workbench_surface')).margin({ left: 16, right: 16, top: this.contentTopInset() + 8, bottom: 8 })
-    }
+  driveSearchSelectionBar() {
+    if (this.driveSelecting) { this.selectionActionBar(false) }
   }
 
   @Builder
@@ -3149,7 +3429,6 @@ struct Index {
           if (this.bootPending && !this.model.authenticated) {
             this.bootView()
           } else {
-            this.sharedInboxCard()
             if (this.model.authenticated) {
               if (this.windowWidth >= 840) {
                 ForEach([this.module + ':' + this.activeTab.toString()], (_key: string): void => {
@@ -3182,6 +3461,7 @@ struct Index {
               }
             } else { this.loginView() }
           }
+          if (this.fileSelectionActive() && !this.photoSelectionActive()) { this.selectionActionBar(true) }
         }.width('100%').height('100%')
           .overlay(this.transferCapsule(), { align: Alignment.Top, offset: { y: this.statusInset + 56 } })
       }.width('100%').height('100%').backgroundColor($r('app.color.workbench_background'))
@@ -3190,7 +3470,7 @@ struct Index {
         .hideTitleBar(!this.model.authenticated)
         .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], this.model.authenticated ? [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM] : [])
         .navDestination(this.destinationBuilder).bindToScrollable(this.activeScrollers())
-        .toolbarConfiguration(this.fileSelectionToolbar, { barStyle: BarStyle.STANDARD }).hideToolBar(!this.fileSelectionActive() && !this.photoSelectionActive())
+        .toolbarConfiguration(this.fileSelectionToolbar, { barStyle: BarStyle.STANDARD }).hideToolBar(!this.photoSelectionActive())
         .titleMode(HdsNavigationTitleMode.MINI).titleBar({ enableComponentSafeArea: false,
           content: { title: { mainTitle: this.pageTitle() },
             backIcon: this.module === 'root' && !this.fileSelectionActive() ? undefined : { icon: this.navigationBackSymbol(),

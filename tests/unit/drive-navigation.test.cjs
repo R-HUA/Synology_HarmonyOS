@@ -62,14 +62,18 @@ function page() {
     calls, module: 'drive', activeTab: 0, rootTab: 1, driveTabId: 'mydrive', photoTabId: 'photos',
     driveMoreView: '', photoMoreShared: false, photosInitialized: true,
     drivePinned: [], photoPinned: [], showPhotoShared: true, pickerMode: '', bootPending: false,
-    sheetVisible: false, formSubmitting: false, pendingEntries: [], fileSelecting: false, selectedFiles: [], pageActive: true,
+    sheetVisible: false, formSubmitting: false, pickerEntries: [], pickerScrollOffset: 0, fileSelecting: false, selectedFiles: [], pageActive: true,
+    filesScroller: { currentOffset: () => ({ yOffset: 120 }), scrollTo(options) { calls.push('scroll:' + options.yOffset); } },
+    showTitleMenuError(message) { calls.push('toast:' + message); },
     photoSpace: P.Personal, albumSpace: P.Personal, sharedSpace: P.Shared,
     navStack: { size: () => paths.length, getAllPathName: () => paths, pop() { calls.push('pop'); paths.pop(); },
       clear() { paths.length = 0; }, pushPathByName(name, parameter) { paths.push(name); calls.push([name, parameter]); } },
     backup: { sources: [{}], selecting: false, submitting: false, reset() {}, async submit() { this.sources = []; } },
     tabsController: { changeIndex(index) { calls.push('index:' + index); } },
     updateTelemetryMode() {},
-    model: { authenticated: true, directory: '/hidden', busy: false, supports: () => true, extensions: {}, queue: { ready: true },
+    model: { authenticated: true, directory: '/hidden', busy: false, directoryPickOrigin: '/hidden', sharedInbox: { pendingCount: 0 },
+      beginDirectoryPick() { calls.push('pick-begin'); }, endDirectoryPick() { calls.push('pick-end'); this.directory = this.directoryPickOrigin; return true; },
+      dismissFileFeedback() {}, discardSharedFiles() { calls.push('discard-shared'); }, supports: () => true, extensions: {}, queue: { ready: true },
       photoBackup: { busy: false },
       async submitPhotoUpload(upload) { calls.push('photos-upload'); await upload.submit(); },
       goBack() { calls.push('station-back'); this.directory = ''; },
@@ -90,7 +94,7 @@ function page() {
   for (const name of ['switchTab', 'exitModule', 'enterModule', 'selectModuleTab', 'navigationBusy', 'visibleTabs',
     'expectedPhotoSpace', 'expectedPhotoSection', 'ensurePhotosOpen', 'effectivePhotoTab', 'exitDriveSearch',
     'backToDriveMore', 'driveViewMatches', 'selectDriveMore', 'selectPhotoSpace', 'cancelDirectoryPicker', 'cancelFileSelection',
-    'openModuleTasks', 'openPhotoTransfers', 'showAllTasks']) state[name] = method(index, name);
+    'openModuleTasks', 'openPhotoTransfers', 'showAllTasks', 'openDirectoryPicker', 'leaveDirectoryPicker']) state[name] = method(index, name, { setTimeout: fn => fn() });
   return state;
 }
 
@@ -110,7 +114,8 @@ function selectedFilePage() {
   state.model.driveTransfers = { ready: true, available: true, busy: false, errorText: '' };
   state.model.driveSharing = { available: true, hasPending: false };
   for (const name of ['cancelDriveSelection', 'fileSelectionActive', 'selectedDriveEntries', 'selectionCount',
-    'fileSelectionActionAllowed', 'fileSelectionAction', 'fileSelectionMenuItems', 'driveEntryActions',
+    'fileSelectionActionAllowed', 'fileSelectionActionSupported', 'fileSelectionAction', 'fileSelectionMenuItems', 'driveEntryActions',
+    'fileEntryActions', 'selectionActionTap', 'selectionActionState', 'selectionDisabledReason',
     'selectLoadedFiles', 'driveSelectionLocationChanged', 'driveSelectionEntriesChanged']) state[name] = method(index, name);
   return state;
 }
@@ -169,11 +174,12 @@ test('single-selection more reuses details and rename while batch actions do not
   const menu = state.fileSelectionMenuItems();
   assert.equal(menu.filter(item => item.id === 'detail').length, 1);
   assert.equal(menu.filter(item => item.id === 'rename').length, 1);
-  assert.ok(menu.every(item => !['copy', 'share', 'delete', 'move', 'download'].includes(item.id)));
+  assert.ok(menu.every(item => !['copy', 'delete', 'move', 'download'].includes(item.id)));
+  assert.equal(menu.filter(item => item.id === 'share').length, 1);
   menu.find(item => item.id === 'detail').action();
   assert.equal(state.driveDetailEntry, state.model.drive.entries[0]); assert.equal(state.driveDetailVisible, true);
   state.selectedDriveIds = ['a', 'b'];
-  assert.equal(state.fileSelectionMenuItems().length, 2);
+  assert.deepEqual(Array.from(state.fileSelectionMenuItems(), item => item.id), ['share']);
 });
 
 test('late download completion cannot clear a new session selection or open its transfer page', async () => {
@@ -189,7 +195,7 @@ test('late download completion cannot clear a new session selection or open its 
 
 test('File Station selection retains its own capability and folder download restrictions', () => {
   const state = selectedFilePage(); state.module = 'root'; state.activeTab = 1; state.fileSelecting = true;
-  state.model.extensions.canWrite = () => false;
+  state.model.extensions.canWrite = () => false; state.model.fileTaskStartable = true;
   state.selectedFiles = [{ path: '/one', isDirectory: true }];
   assert.equal(state.fileSelectionActionAllowed('download'), false);
   assert.equal(state.fileSelectionActionAllowed('share'), false);
@@ -341,17 +347,19 @@ test('backup uses Photos folders and NAS downloads retain the File Station picke
   assert.deepEqual(state.calls, [['photo-actions', undefined], ['photo-target', 'backup']]); assert.equal(state.module, 'photos'); assert.equal(state.activeTab, 3);
   state.cancelDirectoryPicker(); state.calls.length = 0;
   method(index, 'chooseDownloadDirectory').call(state);
-  assert.deepEqual(state.calls, [['directory-picker', 'download']]); assert.equal(state.model.extensions.downloadFormRequested, true);
-  state.model.extensions.setDownloadDestination = path => { state.model.extensions.downloadDestination = path; };
-  method(index, 'useDownloadDirectory').call(state); assert.equal(state.model.extensions.downloadDestination, 'hidden');
+  assert.deepEqual(state.calls, ['pick-begin', ['directory-picker', 'save']]); assert.equal(state.pickerMode, 'save');
+  state.calls.length = 0; state.cancelDirectoryPicker();
+  assert.deepEqual(state.calls, ['pick-end', 'pop', 'scroll:120']);
   assert.equal(state.pickerMode, ''); assert.equal(state.module, 'photos');
   assert.match(index, /name === 'directory-picker'/); assert.match(photoPage, /onChooseBackup/);
   assert.doesNotMatch(index + photoPage, /choosingBackupTarget|choosingDownloadTarget|fileSourceSwitch/);
 });
 test('picker back goes up the selected directory before returning to the existing stack', () => {
   const state = page(); method(index, 'chooseDownloadDirectory').call(state); state.calls.length = 0;
-  method(index, 'onBackPress').call(state); assert.deepEqual(state.calls, ['station-back']); assert.equal(state.pickerMode, 'download');
-  state.calls.length = 0; method(index, 'onBackPress').call(state); assert.deepEqual(state.calls, ['pop']); assert.equal(state.pickerMode, '');
+  state.model.directory = '/hidden/sub';
+  method(index, 'onBackPress').call(state); assert.deepEqual(state.calls, ['station-back']); assert.equal(state.pickerMode, 'save');
+  state.model.directory = '/hidden'; state.calls.length = 0; method(index, 'onBackPress').call(state);
+  assert.deepEqual(state.calls, ['pick-end', 'pop', 'scroll:120']); assert.equal(state.pickerMode, '');
 });
 test('manual photo upload submits the picker selection directly and cancellation cannot submit old choices', async () => {
   const state = page(); state.module = 'photos';
@@ -578,9 +586,9 @@ test('failed Drive view switches cannot navigate or search the hidden old folder
 });
 
 
-test('module back preserves a pending File Station operation in the hidden root page', () => {
-  const state = page(); const pending = [{ path: '/a' }, { path: '/b' }]; state.pendingEntries = pending; state.pendingOperation = 'copy';
+test('module back keeps the File Station selection in the hidden root page', () => {
+  const state = page(); state.fileSelecting = true; state.selectedFiles = [{ path: '/a' }, { path: '/b' }];
   method(index, 'onBackPress').call(state);
-  assert.equal(state.module, 'root'); assert.equal(state.pendingEntries, pending); assert.equal(state.pendingOperation, 'copy');
-  method(index, 'onBackPress').call(state); assert.equal(state.pendingEntries.length, 0); assert.equal(state.pendingOperation, '');
+  assert.equal(state.module, 'root'); assert.equal(state.selectedFiles.length, 2);
+  assert.doesNotMatch(index, /pendingEntries|pendingOperation|sharedInboxCard/);
 });
