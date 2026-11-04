@@ -1631,9 +1631,8 @@ struct Index {
     if (this.leaveDirectoryPicker()) { this.model.discardSharedFiles(); }
   }
 
-  /** 确认即标记本批已处理；被拦截、零项接收或失败时按“未执行”弹框，只有“重新选择位置”会重开。 */
+  /** 确认即标记本批已处理；被拦截、零项或部分接收、失败时按“未执行”弹框，只有“重新选择位置”会重开。 */
   private async submitSharedUpload(target: string): Promise<void> {
-    const count = this.model.sharedInbox.pendingCount;
     this.markShareBatchHandled();
     let reason = '';
     if (this.transferSubmitting || this.model.queue.busy || this.model.busy) { reason = '传输队列暂不可用，请稍后再试'; }
@@ -1643,18 +1642,32 @@ struct Index {
       catch (error) { reason = error instanceof Error ? error.message : '传输操作未完成'; }
       finally { this.transferSubmitting = false; }
     }
-    if (reason.length > 0) { this.showShareUploadFailed(count, reason); }
+    // 已接收的文件会从收件箱移走；按上传后剩余数量提示，剩余为 0 不弹框。
+    if (reason.length > 0) { this.showShareUploadFailed(reason); }
   }
 
-  private showShareUploadFailed(count: number, reason: string): void {
+  /** 弹框不可点外部关闭，保证剩余文件始终有“放弃 / 重新选择位置”入口。 */
+  private showShareUploadFailed(reason: string): void {
+    const count = this.model.sharedInbox.pendingCount;
+    if (count === 0) { return; }
     this.getUIContext().showAlertDialog({ title: '上传未执行',
-      message: count.toString() + ' 个文件没有发送到 NAS，原因：' + trimSentence(reason) + '。', autoCancel: true,
-      primaryButton: { value: '关闭', action: (): void => {} },
-      secondaryButton: { value: '重新选择位置', action: (): void => { this.reopenSharePicker(); } } });
+      message: count.toString() + ' 个文件没有发送到 NAS，原因：' + trimSentence(reason) + '。', autoCancel: false,
+      primaryButton: { value: '放弃', fontColor: $r('sys.color.warning'), action: (): void => { this.discardSharedAfterFailure(reason); } },
+      secondaryButton: { value: '重新选择位置', action: (): void => { this.reopenSharePicker(reason); } } });
   }
 
-  private reopenSharePicker(): void {
-    if (!this.model.authenticated || this.model.sharedInbox.pendingCount === 0 || this.pickerMode.length > 0) { return; }
+  private discardSharedAfterFailure(reason: string): void {
+    if (this.model.busy || this.model.queue.busy) {
+      this.showTitleMenuError('正在传输，稍后再放弃'); this.showShareUploadFailed(reason); return;
+    }
+    this.model.discardSharedFiles();
+  }
+
+  private reopenSharePicker(reason: string): void {
+    if (!this.model.authenticated || this.model.sharedInbox.pendingCount === 0) { return; }
+    if (this.model.busy || this.pickerMode.length > 0) {
+      this.showTitleMenuError('正在加载，请稍候'); this.showShareUploadFailed(reason); return;
+    }
     if (this.module !== 'root') { this.exitModule(); }
     this.openDirectoryPicker('share-inbox');
   }

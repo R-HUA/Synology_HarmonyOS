@@ -688,26 +688,39 @@ test('discarding shared files while transferring keeps the picker open and never
   state.model.sharedInbox.pendingCount = 1; changed(); assert.equal(state.pickerMode, 'share-inbox');
 });
 
-test('blocked or failed shared upload shows the not-sent dialog and only 重新选择位置 reopens the picker', async () => {
+test('blocked or failed shared upload shows the remaining count with 放弃 / 重新选择位置 and never auto-reopens', async () => {
   const state = page(); let dialog;
   state.getUIContext = () => ({ showAlertDialog(options) { dialog = options; } });
   state.showShareUploadFailed = method(index, 'showShareUploadFailed', { trimSentence: text => text.replace(/[。.\s]+$/, '') });
+  state.discardSharedAfterFailure = method(index, 'discardSharedAfterFailure');
   state.submitSharedUpload = method(index, 'submitSharedUpload');
   const changed = () => method(index, 'sharedInboxChanged').call(state);
   state.model.sharedInbox.pendingCount = 2; changed(); state.leaveDirectoryPicker();
-  // 队列忙：被拦截。
+  // 队列忙：被拦截，弹框不可点外部关闭。
   state.model.queue.busy = true; await state.submitSharedUpload('/share');
   assert.equal(dialog.title, '上传未执行'); assert.equal(dialog.message, '2 个文件没有发送到 NAS，原因：传输队列暂不可用，请稍后再试。');
-  assert.equal(dialog.primaryButton.value, '关闭'); assert.equal(dialog.secondaryButton.value, '重新选择位置');
-  state.model.queue.busy = false; state.calls.length = 0; changed(); assert.equal(state.pickerMode, '');
-  dialog.primaryButton.action(); changed(); assert.equal(state.pickerMode, '');
-  // 零项被接收：模型返回原因。
-  dialog = undefined; state.model.uploadSharedFiles = async () => '传输队列没有接收这些文件';
+  assert.equal(dialog.autoCancel, false);
+  assert.equal(dialog.primaryButton.value, '放弃'); assert.ok(dialog.primaryButton.fontColor); assert.equal(dialog.secondaryButton.value, '重新选择位置');
+  // 忙碌时放弃：提示并重新给出弹框，文件不被清理。
+  state.calls.length = 0; const first = dialog; dialog = undefined; first.primaryButton.action();
+  assert.deepEqual(state.calls, ['toast:正在传输，稍后再放弃']); assert.equal(dialog.title, '上传未执行');
+  state.model.queue.busy = false; changed(); assert.equal(state.pickerMode, '');
+  // 加载中重新选择位置：提示并保留弹框。
+  state.model.busy = true; state.calls.length = 0; const second = dialog; dialog = undefined; second.secondaryButton.action();
+  assert.deepEqual(state.calls, ['toast:正在加载，请稍候']); assert.equal(state.pickerMode, ''); assert.equal(dialog.title, '上传未执行');
+  state.model.busy = false; dialog.secondaryButton.action(); assert.equal(state.pickerMode, 'share-inbox');
+  // 部分接收：按上传后剩余数量提示。
+  state.leaveDirectoryPicker(); dialog = undefined;
+  state.model.uploadSharedFiles = async () => { const inbox = state.model.sharedInbox; inbox.files = inbox.files.slice(1); return '传输队列没有接收这些文件'; };
   await state.submitSharedUpload('/share');
-  assert.equal(dialog.message, '2 个文件没有发送到 NAS，原因：传输队列没有接收这些文件。');
+  assert.equal(dialog.message, '1 个文件没有发送到 NAS，原因：传输队列没有接收这些文件。');
   changed(); assert.equal(state.pickerMode, '');
-  dialog.secondaryButton.action(); assert.equal(state.pickerMode, 'share-inbox');
-  // 成功不弹框。
-  state.leaveDirectoryPicker(); dialog = undefined; state.model.uploadSharedFiles = async () => '';
+  // 空闲时放弃：清理收件箱。
+  state.calls.length = 0; dialog.primaryButton.action(); assert.deepEqual(state.calls, ['discard-shared']);
+  // 全部接收（剩余 0）即使返回原因也不弹框；成功不弹框。
+  state.model.sharedInbox.pendingCount = 2; dialog = undefined;
+  state.model.uploadSharedFiles = async () => { state.model.sharedInbox.pendingCount = 0; return '连接已变化，文件没有上传'; };
+  await state.submitSharedUpload('/share'); assert.equal(dialog, undefined);
+  state.model.sharedInbox.pendingCount = 2; state.model.uploadSharedFiles = async () => { state.model.sharedInbox.pendingCount = 0; return ''; };
   await state.submitSharedUpload('/share'); assert.equal(dialog, undefined);
 });
