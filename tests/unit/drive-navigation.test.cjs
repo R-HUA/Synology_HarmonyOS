@@ -604,7 +604,7 @@ test('picker subtitle always shows the path; the invalid reason is only spoken a
   state.model.directory = '';
   assert.equal(state.pickerSubtitle(), '请进入一个共享文件夹');
   assert.doesNotMatch(index, /menu: \{ value: this\.model\.supports\('SYNO\.FileStation\.CreateFolder'\)/);
-  assert.match(index, /accessibilityDescription\('不可用，' \+ unavailableReason\)/);
+  assert.match(index, /accessibilityDescription: dimmed \? '不可用，' \+ unavailableReason : undefined/);
   assert.doesNotMatch(require('node:fs').readFileSync(require('node:path').join(__dirname, '../../entry/src/main/ets/features/files/FileStationPage.ets'), 'utf8'), /refreshedCount/);
 });
 

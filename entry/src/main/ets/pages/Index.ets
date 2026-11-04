@@ -660,13 +660,13 @@ struct Index {
   /** 置灰按钮保持可点击，仅降低不透明度；点击后给出原因，避免“点了没反应”。 */
   private actionBarButton(label: Resource | string, icon: Resource, dimmed: boolean, onClick: () => void,
     primary: boolean = false, unavailableReason: string = ''): ActionBarButton {
-    const modifier = new ButtonModifier().opacity(dimmed ? 0.4 : 1);
-    if (dimmed) { modifier.accessibilityDescription('不可用，' + unavailableReason); }
+    // 读屏描述走 ActionBarButton 自带字段，避免被组件内部覆盖；modifier 只负责透明度。
     return new ActionBarButton({ enabled: true, onClick: onClick,
       baseIconSymbolGlyphModifier: new SymbolGlyphModifier(icon),
       iconFillColor: primary ? undefined : this.secondaryIconColor(),
       accessibilityText: label, hoverTips: label,
-      buttonModifier: modifier });
+      accessibilityDescription: dimmed ? '不可用，' + unavailableReason : undefined,
+      buttonModifier: new ButtonModifier().opacity(dimmed ? 0.4 : 1) });
   }
 
   private secondaryIconColor(): ColorMetrics | undefined {
