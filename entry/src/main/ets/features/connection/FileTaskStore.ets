@@ -42,9 +42,11 @@ export class FileTaskStore {
   async save(tasks: FileTaskItem[]): Promise<void> {
     if (this.path.length === 0) { throw new NasFailure(NasErrorKind.Protocol, '尚未成功读取文件操作记录，不能覆盖原记录。'); }
     const snapshot: FileTaskSnapshot = { version: 2, scope: this.scope, tasks: tasks };
-    decodeFileTasks(JSON.stringify(snapshot), this.scope);
+    // 写盘前的校验失败时原记录没有被改动，用 InvalidInput 告诉调用方可以直接放弃这次写入。
+    try { decodeFileTasks(JSON.stringify(snapshot), this.scope); }
+    catch { throw new NasFailure(NasErrorKind.InvalidInput, '这次操作的记录不符合保存格式。'); }
     const bytes = new util.TextEncoder().encodeInto(JSON.stringify(snapshot));
-    if (bytes.length > 1024 * 1024) { throw new NasFailure(NasErrorKind.Protocol, '文件操作记录过大，无法完整保存。'); }
+    if (bytes.length > 1024 * 1024) { throw new NasFailure(NasErrorKind.InvalidInput, '文件操作记录过大，无法保存这次操作。'); }
     await writePrivateSnapshot(this.path, bytes);
   }
 }

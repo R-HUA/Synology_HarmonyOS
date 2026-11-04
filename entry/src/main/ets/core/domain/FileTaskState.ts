@@ -2,6 +2,9 @@ import { nasRecord, nasString, NasErrorKind, NasFailure, validateLogicalPath } f
 import { NasFileTaskKind, validateFileTask } from './FileOperations';
 import type { FileTaskItem, FileTaskState, NasFileTask, FileMutationKind } from './FileOperations';
 
+/** 单个文件任务最多记录的来源路径数，防止异常数据撑大记录文件。 */
+export const MAX_TASK_SOURCES = 1000;
+
 export interface FileTaskSnapshot { version: number; scope: string; tasks: FileTaskItem[]; }
 
 function invalidTasks(): NasFailure {
@@ -48,7 +51,10 @@ export function decodeFileTasks(text: string, scope: string): FileTaskItem[] {
       operation = row['operation'] as FileMutationKind;
       sources = (row['sources'] as Object[]).map((path: Object): string => { const text = nasString(path); validateLogicalPath(text); return text; });
       createdAt = row['createdAt'] as number;
-      if (operation !== 'legacy' && (sources.length !== 1 || createdAt <= 0)) { throw invalidTasks(); }
+      // 删除、复制、移动是一次批量提交，可以有多个来源；新建和重命名只针对一项。
+      const batch = operation === 'delete' || operation === 'copy' || operation === 'move';
+      if (operation !== 'legacy' && (createdAt <= 0 || sources.length === 0 ||
+        (batch ? sources.length > MAX_TASK_SOURCES : sources.length !== 1))) { throw invalidTasks(); }
       if (row['target'] !== undefined) { target = nasString(row['target']); validateLogicalPath(target); }
       if (operation !== 'legacy' && operation !== 'delete' && target === undefined) { throw invalidTasks(); }
       if (task !== undefined && operation !== 'legacy' &&

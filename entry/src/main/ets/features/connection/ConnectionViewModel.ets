@@ -781,12 +781,17 @@ export class ConnectionViewModel {
       await store.save(tasks);
       if (ticket === this.generation) { this.fileTasksReady = true; this.fileTasksErrorText = ''; }
       return true;
-    } catch {
-      if (ticket === this.generation) {
-        this.fileTasksReady = false;
-        this.fileTasksErrorText = '文件操作记录保存失败，新的写入已暂停；请在任务页重试保存并核对已有操作。';
-        this.errorText = this.fileTasksErrorText;
+    } catch (error) {
+      if (ticket !== this.generation) { return false; }
+      if (error instanceof NasFailure && error.kind === NasErrorKind.InvalidInput) {
+        // 写盘前就被拒绝：原记录没变，请求也没发出，不需要暂停其他写入。
+        this.errorText = '操作未发送：' + error.message + '可以重试。';
+        return false;
       }
+      this.fileTasksReady = false;
+      const reason = error instanceof NasFailure ? error.message : '无法写入本机存储。';
+      this.fileTasksErrorText = '文件操作记录保存失败（' + reason + '），新的写入已暂停；请在任务页重试保存。';
+      this.errorText = this.fileTasksErrorText;
       return false;
     }
   }

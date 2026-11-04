@@ -594,3 +594,21 @@ test('stored task schema rejects foreign scopes, duplicate handles and malformed
   assert.throws(() => taskState.decodeFileTasks(JSON.stringify({ ...snapshot, tasks: [persistedTask,
     { ...persistedTask, id: '22222222-2222-4222-8222-222222222222' }] }), 'scope-a'));
 });
+
+test('actual task store keeps multi-selection delete, copy and move tasks, but single-item operations stay single', async () => {
+  const { FileTaskStore, writes } = fileStoreFixture();
+  const store = new FileTaskStore();
+  const context = { filesDir: '/private' };
+  await store.load(context, 'https://nas.example.test:5001', 'alice');
+  const sources = ['/share/a.txt', '/share/b.txt'];
+  const batch = [
+    { ...persistedTask, operation: 'delete', sources, target: undefined, task: { taskId: 'del', kind: 0 } },
+    { ...persistedTask, id: '22222222-2222-4222-8222-222222222222', operation: 'copy', sources, task: { taskId: 'cp', kind: 1 } },
+    { ...persistedTask, id: '33333333-3333-4333-8333-333333333333', operation: 'move', sources, task: { taskId: 'mv', kind: 2 } }];
+  await store.save(batch);
+  assert.deepEqual(plain(await new FileTaskStore().load(context, 'https://nas.example.test:5001', 'alice')).map(item => item.sources), [sources, sources, sources]);
+  const count = writes.length;
+  await assert.rejects(store.save([{ ...persistedTask, operation: 'rename', sources, task: undefined, state: 'failed' }]),
+    error => error.kind === 0 && /格式/.test(error.message));
+  assert.equal(writes.length, count);
+});
