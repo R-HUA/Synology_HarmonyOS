@@ -364,8 +364,10 @@ export struct WorkbenchEntryRow {
           .accessibilityText(this.title)
         if (this.selecting) {
           Row() {
-            Stack({ alignContent: Alignment.BottomEnd }) {
-              Checkbox().select(this.selected).width(24).height(24)
+            // 勾选框放在缩略图右上角并留 4vp 间距，不压住图标主体。
+            Stack({ alignContent: Alignment.TopEnd }) {
+              Checkbox().select(this.selected).width(24).height(24).margin({ top: 4, right: 4 })
+                .unselectedColor($r('sys.color.icon_secondary'))
                 .responseRegion({ x: -12, y: -12, width: 48, height: 48 })
                 .enabled(this.selectionAvailable).accessibilityText(this.title)
                 .onChange((value: boolean): void => { if (value !== this.selected) { this.onSelect(); } })
@@ -378,6 +380,7 @@ export struct WorkbenchEntryRow {
       Row() {
         if (this.selecting) {
           Checkbox().select(this.selected).width(24).height(24).margin({ left: 16, right: 0 })
+            .unselectedColor($r('sys.color.icon_secondary'))
             .responseRegion({ x: -12, y: -12, width: 48, height: 48 })
             .enabled(this.selectionAvailable).accessibilityText(this.title)
             .onChange((value: boolean): void => { if (value !== this.selected) { this.onSelect(); } })
